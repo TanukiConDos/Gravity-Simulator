@@ -5,19 +5,11 @@ import "core:log"
 import "core:strings"
 import "vendor:vulkan"
 
-// Neutral compute entry points for a producer that must not import the Vulkan
-// backend (the GPU physics solver, through the front's proxy). Every procedure
-// takes and returns the plain handles of `shared/gfx.odin`; the Vulkan types and
-// flag translation stay in this file.
-
 @(private)
 _compute_of :: proc(c: gfx.Compute) -> ^Compute {
 	return cast(^Compute)rawptr(c)
 }
 
-// compute_attach opens a compute context on the backend's device. The context
-// borrows the device (`owns_device = false`) and refuses to attach when compute
-// would alias the graphics queue: the two threads would share one queue.
 compute_attach :: proc(backend: ^Backend) -> (result: ^Compute, ok: bool) {
 	if backend == nil || !backend.gpu.has_compute || backend.gpu.compute_queue_is_shared {
 		return nil, false
@@ -34,22 +26,16 @@ compute_attach :: proc(backend: ^Backend) -> (result: ^Compute, ok: bool) {
 	return self, true
 }
 
-// compute_detach closes a context created by `compute_attach`. The device stays
-// with the backend.
 compute_detach :: proc(self: ^Compute) {
 	if self == nil {return}
 	compute_close(self)
 	free(self)
 }
 
-// compute_handle converts a context into the opaque handle producers hold. A
-// headless context built by `compute_init_headless` converts the same way, so
-// the producer API is identical in the app and in the bench/tests.
 compute_handle :: proc(self: ^Compute) -> gfx.Compute {
 	return gfx.Compute(rawptr(self))
 }
 
-// compute_device_info describes the context's device.
 compute_device_info :: proc(c: gfx.Compute) -> gfx.Info {
 	self := _compute_of(c)
 	if self == nil || self.gpu == nil {return {}}
@@ -61,23 +47,18 @@ compute_device_info :: proc(c: gfx.Compute) -> gfx.Info {
 	}
 }
 
-// compute_timeline_handle is the timeline every submission signals.
 compute_timeline_handle :: proc(c: gfx.Compute) -> gfx.Semaphore {
 	self := _compute_of(c)
 	if self == nil || self.gpu == nil {return 0}
 	return gfx.Semaphore(u64(self.timeline.semaphore))
 }
 
-// compute_semaphore_value reads a timeline semaphore's counter without waiting.
 compute_semaphore_value :: proc(c: gfx.Compute, semaphore: gfx.Semaphore) -> u64 {
 	self := _compute_of(c)
 	if self == nil || self.gpu == nil {return 0}
 	return semaphore_counter(self.gpu.device, vulkan.Semaphore(u64(semaphore)))
 }
 
-// compute_buffer_create allocates a buffer through the context's allocator.
-// `sharing = .RENDER` makes it CONCURRENT across the graphics and compute
-// families when they differ and the context borrows a renderer's device.
 compute_buffer_create :: proc(
 	c: gfx.Compute,
 	bytes: u64,
@@ -110,7 +91,7 @@ compute_buffer_create :: proc(
 	}
 
 	buffer := new(Buffer)
-	buffer^, ok = buffer_init_shared(self.gpu, vulkan.DeviceSize(bytes), flags, kind, family_list)
+	buffer^, ok = buffer_init(self.gpu, vulkan.DeviceSize(bytes), flags, kind, family_list)
 	if !ok {
 		free(buffer)
 		return {}, false
@@ -118,7 +99,6 @@ compute_buffer_create :: proc(
 	return gfx.Buffer{id = rawptr(buffer), size = u64(buffer.size), mapped = buffer.mapped}, true
 }
 
-// compute_buffer_destroy releases a buffer created by compute_buffer_create.
 compute_buffer_destroy :: proc(c: gfx.Compute, buffer: ^gfx.Buffer) {
 	if buffer == nil || buffer.id == nil {return}
 	owned := cast(^Buffer)buffer.id
@@ -127,10 +107,6 @@ compute_buffer_destroy :: proc(c: gfx.Compute, buffer: ^gfx.Buffer) {
 	buffer^ = {}
 }
 
-// compute_pipeline_create registers a compute pipeline together with the
-// external push-descriptor bindings the producer fills per pass. `bindings` are
-// the shader's storage-buffer binding indices (set 0); `job` is the manifest job
-// name so the pipeline can be rebuilt on hot reload.
 compute_pipeline_create :: proc(
 	c: gfx.Compute,
 	name, job: string,
@@ -187,15 +163,9 @@ _compute_validate_rebuilt_pipeline :: proc(
 		}
 		return true
 	}
-	// Entry points registered without a producer (the bench probe) declare no
-	// external push descriptors; their reflection is self-contained.
 	return true
 }
 
-// compute_reload_pipelines rebuilds every pipeline registered on this context
-// from the current SPIR-V. It waits on the context's timeline first, so it must
-// be called from the thread that submits to the context and when no other
-// submission is in flight. On failure the live pipelines are kept.
 compute_reload_pipelines :: proc(c: gfx.Compute) -> bool {
 	self := _compute_of(c)
 	if self == nil || self.gpu == nil {return false}
@@ -224,7 +194,6 @@ _producer_pipeline :: proc(self: ^Compute, pipeline: gfx.Pipeline) -> (^Pipeline
 	return pipeline_registry_get(&self.pipelines, entry.id), &entry.push
 }
 
-// compute_start reserves a submission slot and opens its command buffer.
 compute_start :: proc(c: gfx.Compute) -> gfx.Command {
 	self := _compute_of(c)
 	assert(self != nil, "compute_start on a null context")
@@ -232,22 +201,18 @@ compute_start :: proc(c: gfx.Compute) -> gfx.Command {
 	return gfx.Command{id = rawptr(cmd), slot = u32(slot)}
 }
 
-// compute_finish closes and submits the slot, returning the timeline value that
-// signals completion.
 compute_finish :: proc(c: gfx.Compute, cmd: gfx.Command) -> u64 {
 	self := _compute_of(c)
 	assert(self != nil, "compute_finish on a null context")
 	return compute_submit(self, int(cmd.slot))
 }
 
-// compute_await blocks until the timeline reaches `value`.
 compute_await :: proc(c: gfx.Compute, value: u64) {
 	self := _compute_of(c)
 	if self == nil {return}
 	compute_wait(self, value)
 }
 
-// compute_barrier transitions a buffer between the two access scopes.
 compute_barrier :: proc(
 	c: gfx.Compute,
 	cmd: gfx.Command,
@@ -271,9 +236,6 @@ compute_barrier :: proc(
 	)
 }
 
-// compute_advance makes compute writes visible to the next compute pass, and to
-// indirect dispatch reads when `indirect` is set (the tree build's per-level
-// dispatch counts).
 compute_advance :: proc(
 	c: gfx.Compute,
 	cmd: gfx.Command,
@@ -301,8 +263,6 @@ compute_advance :: proc(
 	)
 }
 
-// compute_copy records a buffer-to-buffer copy. Offsets let a producer read a
-// region out of an arena buffer (the tree build's node array).
 compute_copy :: proc(
 	c: gfx.Compute,
 	cmd: gfx.Command,
@@ -321,7 +281,6 @@ compute_copy :: proc(
 	vulkan.CmdCopyBuffer(_command(cmd), _buffer_handle(src), _buffer_handle(dst), 1, &region)
 }
 
-// compute_fill_zero clears a region (the tree build's contact counter).
 compute_fill_zero :: proc(cmd: gfx.Command, buffer: gfx.Buffer, offset, bytes: u64) {
 	if buffer.id == nil {return}
 	vulkan.CmdFillBuffer(
@@ -333,19 +292,15 @@ compute_fill_zero :: proc(cmd: gfx.Command, buffer: gfx.Buffer, offset, bytes: u
 	)
 }
 
-// compute_dispatch runs a direct dispatch.
 compute_dispatch :: proc(cmd: gfx.Command, groups: [3]u32) {
 	vulkan.CmdDispatch(_command(cmd), groups[0], groups[1], groups[2])
 }
 
-// compute_dispatch_indirect runs a dispatch whose group counts are read from
-// `buffer` at `offset`.
 compute_dispatch_indirect :: proc(cmd: gfx.Command, buffer: gfx.Buffer, offset: u64) {
 	if buffer.id == nil {return}
 	vulkan.CmdDispatchIndirect(_command(cmd), _buffer_handle(buffer), vulkan.DeviceSize(offset))
 }
 
-// compute_bind_pipeline makes a producer pipeline current.
 compute_bind_pipeline :: proc(c: gfx.Compute, cmd: gfx.Command, pipeline: gfx.Pipeline) {
 	self := _compute_of(c)
 	if self == nil {return}
@@ -353,7 +308,6 @@ compute_bind_pipeline :: proc(c: gfx.Compute, cmd: gfx.Command, pipeline: gfx.Pi
 	pipeline_bind_compute(pipe, _command(cmd))
 }
 
-// compute_push_constants uploads the pass's push-constant block.
 compute_push_constants :: proc(
 	c: gfx.Compute,
 	cmd: gfx.Command,
@@ -367,8 +321,6 @@ compute_push_constants :: proc(
 	pipeline_push_constants(pipe, _command(cmd), data, size)
 }
 
-// compute_bind_buffers points the pipeline's external bindings at the pass's
-// buffers and pushes them. The slot comes from the command being recorded.
 compute_bind_buffers :: proc(
 	c: gfx.Compute,
 	cmd: gfx.Command,

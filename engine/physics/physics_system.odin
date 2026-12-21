@@ -21,11 +21,6 @@ ADAPTIVE_HEADROOM :: 0.85
 ADAPTIVE_STALE_FACTOR :: 0.5
 ADAPTIVE_MIN_REBUILD_UPDATES :: 2
 
-// The published render view is a triple buffer: the physics thread writes into a
-// free buffer and atomically publishes it, the graphics thread claims the latest
-// published buffer and reads it. Latest wins, the writer never blocks and the
-// reader always sees a complete version. Only the two side threads touch it (one
-// writer, one reader), so the state machine is per buffer.
 SNAPSHOT_BUFFERS :: 3
 
 Snapshot_State :: enum(u32) {
@@ -39,47 +34,22 @@ Snapshot_Buffer :: struct {
 	data:     []Vec3,
 	selected: []u8,
 	count:    int,
-	state:    u32, // atomic Snapshot_State
+	state:    u32,
 }
 
 RenderSnapshot :: struct {
 	buffers:   [SNAPSHOT_BUFFERS]Snapshot_Buffer,
-	published: i32, // atomic buffer index, -1 when nothing has been published
+	published: i32,
 	capacity:  int,
-	// Bodies in the last version the reader successfully copied. Reader-private:
-	// when no newer version is available it re-serves this count so the renderer
-	// re-uploads the data it already holds instead of drawing a stale buffer.
 	last_count: int,
 }
 
-// Set by the graphics thread after a pick readback and consumed by the physics
-// thread, which is the only side allowed to touch the pools. A value of
-// SELECTION_NONE means "no pending request".
 SELECTION_NONE :: i32(-1)
 
 Selection_State :: struct {
 	picked: i32,
 }
 
-// Gravity solver hook. A tick submits a solve early and applies its results only
-// when a consumer needs them, so the backend's work overlaps the CPU systems
-// that do not depend on it:
-//
-//   - `physics_system_gravity` calls `submit`, which records and submits one
-//     solve without waiting. Results stay in the backend's buffers; the pools
-//     are not touched.
-//   - `physics_system_collision` calls `finish` first when the backend's
-//     contacts feed the narrow phase (the octree fold does; see
-//     `finish_at_collision`).
-//   - `physics_system_integrate` calls `finish` first otherwise, before the
-//     position update that needs the new velocities.
-//
-// `finish` waits for the pending submission and applies its results: it writes
-// the velocities into the pool (`vel += acc * dt` happened on the backend, so
-// physics never integrates velocities for a hooked backend) and appends the
-// contacts it found. It is idempotent; a false return uninstalls the hook and
-// re-runs the CPU solver for the current tick. Tree backends read the tree from
-// `physics_state(w)`.
 Gravity_Submit_Proc :: proc(
 	user: rawptr,
 	w: ^ecs.World,
@@ -98,19 +68,10 @@ Gravity_Solver :: struct {
 	user:   rawptr,
 	submit: Gravity_Submit_Proc,
 	finish: Gravity_Finish_Proc,
-	// True when the narrow phase consumes the solve's contacts (the octree
-	// fold): collision finishes the solve before resolving. False lets the
-	// solve overlap the collision pass; integrate finishes it.
 	finish_at_collision: bool,
-	// Optional tree builder. While it is installed physics never builds the CPU
-	// tree: the rebuild decision (interval/adaptive staleness) stays here, the
-	// backend builds (on the GPU) and returns its metrics. A failed build
-	// uninstalls the solver and the CPU builder takes over for good.
 	build_tree: Tree_Build_Proc,
 }
 
-// Tree_Info summarizes a tree build. The adaptive controller, the tests and the
-// bench read it instead of the tree, so a backend can own the tree entirely.
 Tree_Info :: struct {
 	node_count:        int,
 	max_leaf_depth:    int,
@@ -119,7 +80,6 @@ Tree_Info :: struct {
 	max_radius:        f32,
 }
 
-// Tree builder hook; see `Gravity_Solver.build_tree`.
 Tree_Build_Proc :: proc(
 	user: rawptr,
 	w: ^ecs.World,
@@ -131,29 +91,16 @@ Tree_Build_Proc :: proc(
 	ok: bool,
 )
 
-// Installs (or clears, with a zero value) the gravity solver. Call before the
-// world is frozen; the physics thread reads it without synchronization.
 physics_set_gravity_solver :: proc(w: ^ecs.World, solver: Gravity_Solver) {
 	state := physics_state(w)
 	state.gravity_solver = solver
-	// Publish the liveness signal to the graphics thread. Only a solver that
-	// owns the solve (`submit`) makes the backend active; a tree-only hook never
-	// does, so the renderer keeps the snapshot.
 	sync.atomic_store(&state.gravity_backend_active, solver.submit != nil)
 }
 
-// Solver/adaptive state lives as a world resource; the physics systems fetch it
-// at the start of a tick and keep the pointer for their duration.
 Physic_State :: struct {
 	algorithm:           found.Algorithm,
 	gravity_solver:      Gravity_Solver,
-	// Atomic: true while a hooked backend owns the solve. The graphics thread
-	// loads it to decide whether it may keep drawing the backend's render views
-	// or must fall back to the snapshot; the physics thread stores it when the
-	// hook is installed and clears it wherever a failed hook is uninstalled.
 	gravity_backend_active: bool,
-	// A hooked backend's submission is in flight between `physics.gravity` and
-	// the first consumer (`physics.collision` or `physics.integrate`).
 	gravity_pending:     bool,
 	gravity_seconds:     f64,
 	theta:               f32,
@@ -161,8 +108,6 @@ Physic_State :: struct {
 	max_depth:           int,
 	min_half:            f32,
 	tree:                ^OctTree,
-	// True while the hooked backend owns the tree (built on the GPU); the CPU
-	// tree is then nil and only `tree_info` is valid.
 	tree_on_gpu:         bool,
 	tree_info:           Tree_Info,
 	tree_accumulator:    f32,
@@ -204,9 +149,6 @@ _snapshot_destroy :: proc(ptr: rawptr) {
 	free(ptr)
 }
 
-// Sizes every buffer for `capacity` bodies. Owner-thread only (no reader is
-// running during setup); growing while a reader holds a buffer would free the
-// memory it is reading.
 snapshot_reserve :: proc(s: ^RenderSnapshot, capacity: int) {
 	if capacity <= s.capacity {return}
 	for &b in s.buffers {
@@ -228,11 +170,6 @@ physics_state :: proc(w: ^ecs.World) -> ^Physic_State {
 	return state
 }
 
-// physics_gravity_backend_active reports whether a hooked gravity backend
-// currently owns the solve. Safe to call from either thread: it is one atomic
-// load, so the graphics thread can poll it without racing the physics thread.
-// The renderer uses it to return to the snapshot path after a mid-run backend
-// failure uninstalled the hook.
 physics_gravity_backend_active :: proc(w: ^ecs.World) -> bool {
 	state := physics_state(w)
 	return sync.atomic_load(&state.gravity_backend_active)
@@ -251,8 +188,6 @@ selection_state :: proc(w: ^ecs.World) -> ^Selection_State {
 }
 
 physics_init :: proc(w: ^ecs.World, config: found.Config) -> ^Physic_State {
-	// Create every pool and resource up front so the physics and graphics
-	// threads only ever read the registries concurrently.
 	snap := ecs.world_resource(w, RenderSnapshot, _snapshot_destroy)
 	snapshot_reserve(snap, max(w.capacity, body_count(w)))
 	sel := ecs.world_resource(w, Selection_State)
@@ -272,9 +207,6 @@ physics_init :: proc(w: ^ecs.World, config: found.Config) -> ^Physic_State {
 	return s
 }
 
-// _physics_configure copies the live-tunable fields from `config`. The solver
-// keeps its algorithmic choices (algorithm, depth) here too, but `algorithm` is
-// set only at init because switching it needs a different solver hook.
 @(private)
 _physics_configure :: proc(s: ^Physic_State, config: found.Config) {
 	s.theta = config.theta
@@ -292,9 +224,6 @@ _physics_configure :: proc(s: ^Physic_State, config: found.Config) {
 	}
 }
 
-// physics_reload_config applies a hot-reloaded config on the physics thread and
-// invalidates the octree so the next gravity tick rebuilds with the new theta /
-// depth / cell size even when the body count and world revision are unchanged.
 physics_reload_config :: proc(w: ^ecs.World, config: found.Config) {
 	s := physics_state(w)
 	_physics_configure(s, config)
@@ -310,9 +239,6 @@ physics_reload_config :: proc(w: ^ecs.World, config: found.Config) {
 	)
 }
 
-// Registers the physics systems as the PHYSICS phase. Dependencies are declared
-// with handles rather than implied by registration order; `integrate` and
-// `select` touch disjoint columns and may share a wave.
 physics_register_systems :: proc(s: ^ecs.Scheduler) {
 	begin := ecs.scheduler_add(s, "physics.begin", .PHYSICS, physics_system_begin)
 	gravity := ecs.scheduler_add(
@@ -365,9 +291,6 @@ physics_register_systems :: proc(s: ^ecs.Scheduler) {
 
 physics_system_begin :: proc(w: ^ecs.World, delta_time: f32) -> bool {
 	state := physics_state(w)
-	// Stamp the tick even when there is nothing to do: an emptied world must
-	// not leave a stale/zero `tick_start` behind, or the first cost measured
-	// after bodies return would span the whole idle period.
 	state.tick_start = time.tick_now()
 	bodies := ecs.world_pool(w, Body).dense[:]
 	if len(bodies) == 0 {return true}
@@ -399,11 +322,6 @@ physics_system_gravity :: proc(w: ^ecs.World, delta_time: f32) -> bool {
 	case .OCTREE:
 		if state.tree != nil || state.tree_on_gpu {
 			if state.tree != nil {state.tree.theta = state.theta}
-			// The gravity traversal doubles as the collision broad phase:
-			// positions do not change between the two phases, so the contacts
-			// it collects are exactly what a separate pass would have found.
-			// The collision sphere is inflated by the tree's build-time max
-			// radius, so the query never hides a contact.
 			clear(&state.collision_contacts)
 			if state.gravity_solver.submit != nil {
 				found.profile_scope_args("gpu.submit", "n=%d theta=%.2f", {len(bodies), state.theta})
@@ -415,21 +333,12 @@ physics_system_gravity :: proc(w: ^ecs.World, delta_time: f32) -> bool {
 	return true
 }
 
-// _uninstall_gravity_solver drops the hook and clears the backend-active signal
-// together, so the graphics thread can never observe a stale "active" while the
-// solver is gone (and it cannot miss the clear when a failure path forgets one
-// of the two stores).
 @(private)
 _uninstall_gravity_solver :: proc(state: ^Physic_State) {
 	state.gravity_solver = {}
 	sync.atomic_store(&state.gravity_backend_active, false)
 }
 
-// _submit_gravity starts one hooked solve. On failure the hook is dropped and
-// the caller runs the CPU solver for this tick; the backend must not have
-// touched the pools. A hook with only one of the two callbacks can never be
-// completed (`_finish_gravity` would dereference a nil finish), so it is
-// rejected here exactly like a failed submit.
 @(private)
 _submit_gravity :: proc(state: ^Physic_State, w: ^ecs.World, bodies: []u32, seconds: f64) -> bool {
 	if state.gravity_solver.submit == nil || state.gravity_solver.finish == nil {
@@ -451,17 +360,9 @@ _submit_gravity :: proc(state: ^Physic_State, w: ^ecs.World, bodies: []u32, seco
 	return false
 }
 
-// _finish_gravity completes a pending submission: it waits, scatters the
-// velocities the backend computed and appends its contacts. Called by whichever
-// system needs the results first; `gravity_pending` keeps it idempotent. When
-// the backend fails, its pools are untouched, so the CPU solver can still
-// produce this tick's gravity.
 @(private)
 _finish_gravity :: proc(state: ^Physic_State, w: ^ecs.World, bodies: []u32) {
 	state.gravity_pending = false
-	// Defensive: `_submit_gravity` refuses a nil finish, so this only triggers
-	// if a caller installs a half-specified hook by hand. Keep the CPU fallback
-	// instead of dereferencing it.
 	if state.gravity_solver.finish == nil {
 		log.errorf("[PHYSIC] Gravity solver has no finish callback; falling back to the CPU solver")
 		_uninstall_gravity_solver(state)
@@ -483,28 +384,16 @@ _finish_gravity :: proc(state: ^Physic_State, w: ^ecs.World, bodies: []u32) {
 	_gravity_cpu_fallback(state, w, bodies)
 }
 
-// _gravity_cpu_fallback re-solves the current tick with the CPU backend after a
-// hooked solve was rejected or failed. The backend must not have touched the
-// pools, so this produces the results the hook would have.
 @(private)
 _gravity_cpu_fallback :: proc(state: ^Physic_State, w: ^ecs.World, bodies: []u32) {
 	switch state.algorithm {
 	case .BRUTE_FORCE:
-		// The finish usually happens after this tick's collision pass when the
-		// brute-force backend is hooked; the fallback then solves gravity from
-		// the post-collision positions. Only a device failure reaches here.
 		_brute_force_solve(w, bodies, state.gravity_seconds)
 	case .OCTREE:
 		_octree_cpu_solve(state, w, bodies, state.gravity_seconds)
 	}
 }
 
-// _octree_cpu_solve runs the CPU octree solve and builds or refreshes the CPU
-// tree. The lazy build happens when a GPU backend fails after physics stopped
-// building the CPU tree, but it is also the normal CPU path. A tree that does
-// not match the world (nil, different body count, or a different world
-// revision) is rebuilt with the same staleness predicate as `_ensure_tree`, so
-// the fallback can never reuse a tree built for a different body set.
 @(private)
 _octree_cpu_solve :: proc(state: ^Physic_State, w: ^ecs.World, bodies: []u32, seconds: f64) {
 	state.tree_on_gpu = false
@@ -514,9 +403,9 @@ _octree_cpu_solve :: proc(state: ^Physic_State, w: ^ecs.World, bodies: []u32, se
 	if stale {
 		found.profile_scope("octree.build")
 		if state.tree != nil {
-			octtree_rebuild_ex(state.tree, view, state.theta, state.max_depth, state.min_half)
+			octtree_rebuild(state.tree, view, state.theta, state.max_depth, state.min_half)
 		} else {
-			state.tree = octtree_create_ex(view, state.theta, state.max_depth, state.min_half)
+			state.tree = octtree_create(view, state.theta, state.max_depth, state.min_half)
 		}
 		state.tree_info = _tree_info(state.tree)
 		_tree_build_bookkeeping(state, w, view, bodies)
@@ -527,9 +416,6 @@ _octree_cpu_solve :: proc(state: ^Physic_State, w: ^ecs.World, bodies: []u32, se
 	_octree_solve(state, bodies, seconds)
 }
 
-// physics_finish_gravity completes a pending hooked solve and applies its
-// results. The systems call it internally; benches and tests that drive the
-// solve steps directly use it too.
 physics_finish_gravity :: proc(w: ^ecs.World) {
 	state := physics_state(w)
 	if !state.gravity_pending {return}
@@ -540,9 +426,6 @@ physics_system_collision :: proc(w: ^ecs.World, _: f32) -> bool {
 	state := physics_state(w)
 	bodies := ecs.world_pool(w, Body).dense[:]
 
-	// The octree fold produces the contacts this phase resolves, so the hooked
-	// solve has to complete first. The brute-force solve does not feed
-	// collision, so it stays in flight through this pass.
 	if state.gravity_pending && state.gravity_solver.finish_at_collision {
 		_finish_gravity(state, w, bodies)
 	}
@@ -581,11 +464,6 @@ physics_system_integrate :: proc(w: ^ecs.World, delta_time: f32) -> bool {
 	return true
 }
 
-// Applies a pick result handed over by the graphics thread. Runs on the physics
-// thread, which owns the Selected pool; an out-of-range index is treated as a
-// miss and simply clears the selection. The pick is consumed with an atomic
-// exchange, so a newer pick stored between a load and a store can never be
-// dropped.
 physics_system_select :: proc(w: ^ecs.World, _: f32) -> bool {
 	sel := selection_state(w)
 	picked := sync.atomic_exchange(&sel.picked, SELECTION_NONE)
@@ -680,9 +558,9 @@ _ensure_tree :: proc(state: ^Physic_State, w: ^ecs.World, delta_time: f32) -> ^O
 			state.tree_on_gpu = false
 		}
 		if state.tree != nil {
-			octtree_rebuild_ex(state.tree, view, state.theta, state.max_depth, state.min_half)
+			octtree_rebuild(state.tree, view, state.theta, state.max_depth, state.min_half)
 		} else {
-			state.tree = octtree_create_ex(view, state.theta, state.max_depth, state.min_half)
+			state.tree = octtree_create(view, state.theta, state.max_depth, state.min_half)
 		}
 		state.tree_on_gpu = false
 		state.tree_info = _tree_info(state.tree)
@@ -705,8 +583,6 @@ _ensure_tree :: proc(state: ^Physic_State, w: ^ecs.World, delta_time: f32) -> ^O
 	return state.tree
 }
 
-// _tree_build_bookkeeping records that the tree now matches the world. Shared by
-// the CPU builder, the backend build hook and the adaptive staleness logic.
 @(private)
 _tree_build_bookkeeping :: proc(state: ^Physic_State, w: ^ecs.World, view: Bodies, bodies: []u32) {
 	state.tree_body_count = len(bodies)
@@ -826,8 +702,6 @@ adaptive_decide :: proc(
 	return
 }
 
-// Claims a free buffer (FREE -> WRITING) so the writer has somewhere to build the
-// next version. Returns -1 when the reader still holds every other buffer.
 @(private)
 _snapshot_acquire_write :: proc(s: ^RenderSnapshot) -> int {
 	for i in 0 ..< SNAPSHOT_BUFFERS {
@@ -842,15 +716,8 @@ _snapshot_acquire_write :: proc(s: ^RenderSnapshot) -> int {
 	return -1
 }
 
-// Copies the pool state into the next buffer and publishes it. Owner thread only.
 physics_snapshot_publish :: proc(w: ^ecs.World) {
 	when !ODIN_DEBUG {
-		// A healthy hooked backend owns the render path: the renderer draws the
-		// backend's buffers directly and never reads the snapshot, so the
-		// per-tick O(N) copy is dead work. Debug builds always publish because
-		// `_backend_verify_direct` compares the direct instances against this
-		// snapshot as its reference. The flag clears when the hook is dropped,
-		// which re-enables publishing on the CPU fallback automatically.
 		if physics_gravity_backend_active(w) {return}
 	}
 	snapshot := physics_snapshot(w)
@@ -867,8 +734,6 @@ physics_snapshot_publish :: proc(w: ^ecs.World) {
 
 	i := _snapshot_acquire_write(snapshot)
 	if i < 0 {
-		// The reader is holding every buffer; skip this version rather than
-		// block the simulation. Rendering keeps the last complete frame.
 		return
 	}
 	buf := &snapshot.buffers[i]
@@ -881,7 +746,6 @@ physics_snapshot_publish :: proc(w: ^ecs.World) {
 	sync.atomic_store(&buf.state, u32(Snapshot_State.PUBLISHED))
 	old := sync.atomic_exchange(&snapshot.published, i32(i))
 	if old >= 0 && int(old) != i {
-		// Release the previous version unless the reader has claimed it.
 		expected := u32(Snapshot_State.PUBLISHED)
 		sync.atomic_compare_exchange_strong(
 			&snapshot.buffers[old].state,
@@ -891,14 +755,6 @@ physics_snapshot_publish :: proc(w: ^ecs.World) {
 	}
 }
 
-// Claims the latest published buffer, copies it and releases it. Reader thread
-// only. Returns the number of bodies copied.
-//
-// When no newer version is available (for example the renderer runs faster than
-// the simulation, or another thread already consumed this version) it returns
-// the last count without touching `dest`, which still holds that version: the
-// caller can re-upload it instead of drawing stale data. Returning 0 here means
-// "nothing has ever been published".
 physics_snapshot_read :: proc(
 	snapshot: ^RenderSnapshot,
 	dest: rawptr,
@@ -931,13 +787,6 @@ physics_snapshot_read :: proc(
 	return snapshot.last_count
 }
 
-// Zero-mass bodies cannot be accelerated: the gravity update divides the pair
-// force by the accelerated body's mass, so a zero divisor yields NaN. Two
-// massless bodies also cannot be separated by the collision resolve, which
-// divides the overlap by the pair's total mass. Both cases skip the
-// interaction; the first one is reported so a bad scene is visible without
-// spamming a log line per pair per tick. `_apply_gravity` runs on parallel
-// workers, hence the atomic.
 @(private)
 _zero_mass_warned: u32
 
@@ -956,11 +805,6 @@ _warn_zero_mass_once :: proc(context_name: string) {
 	}
 }
 
-// Width of the brute-force SIMD inner step, in f32 lanes. Eight lanes is one
-// AVX2 register (one AVX-512 register on a `-microarch:native` build); on a
-// narrower target LLVM splits it into two SSE vectors, so the loop stays
-// correct, just less wide. The accumulation order is fixed by the tile walk
-// and the bisect reduction, so the result is deterministic.
 BRUTE_SIMD_LANES :: 8
 
 @(private)
@@ -968,9 +812,6 @@ _brute_splat :: #force_inline proc(v: f32) -> #simd[BRUTE_SIMD_LANES]f32 {
 	return {v, v, v, v, v, v, v, v}
 }
 
-// The SoA columns are plain `[]f32`, so a vector load can land on any 4-byte
-// offset (the tile start moves with `i`). Load/store unaligned explicitly
-// instead of letting the `^#simd` deref imply the vector's natural alignment.
 @(private)
 _brute_load :: #force_inline proc(p: ^f32) -> #simd[BRUTE_SIMD_LANES]f32 {
 	return intrinsics.unaligned_load((^#simd[BRUTE_SIMD_LANES]f32)(p))
@@ -981,22 +822,6 @@ _brute_store :: #force_inline proc(p: ^f32, v: #simd[BRUTE_SIMD_LANES]f32) {
 	intrinsics.unaligned_store((^#simd[BRUTE_SIMD_LANES]f32)(p), v)
 }
 
-// Tiled, SIMD all-pairs gravity. The scalar reference read every column
-// through the entity index (`dir := pos[j] - pos[i]`), which forces the
-// inner loop to issue three separate AoS loads per pair. Here the body
-// columns are transposed once into a SoA scratch indexed by position in
-// `bodies`, so the inner step loads a whole vector of `j` with one
-// contiguous load and computes eight pairs per `sqrt`/divide.
-//
-// Numeric notes:
-//  - The scalar form already widened an f32 distance to f64 before the
-//    `sqrt`; eight f32 lanes use an f32 `sqrt` instead. The relative
-//    difference is ~1e-7 and is measured against the GPU parity gates.
-//  - The cancelled form `G*m_other / dist_sq` (as in the GPU kernels) is
-//    kept: the f64 `G*m1*m2` numerator would overflow f32, while this form
-//    fits. The accelerated body's mass cancels for positive masses.
-//  - Newton's third law keeps the kick/symmetry structure: body `i` gains
-//    the pair's pull and body `j` loses it, accumulated in place.
 _brute_force_solve :: proc(w: ^ecs.World, bodies: []u32, seconds: f64) {
 	pos := ecs.world_pool(w, Position).data
 	vel := ecs.world_pool(w, Velocity).data
@@ -1005,8 +830,6 @@ _brute_force_solve :: proc(w: ^ecs.World, bodies: []u32, seconds: f64) {
 	n := len(bodies)
 	if n < 2 {return}
 
-	// Seven SoA columns: position (x, y, z), mass, and the running
-	// acceleration (x, y, z), each indexed by the position in `bodies`.
 	scratch := make([]f32, 7 * n)
 	defer delete(scratch)
 	sx := scratch[0 * n:1 * n]
@@ -1042,9 +865,6 @@ _brute_force_solve :: proc(w: ^ecs.World, bodies: []u32, seconds: f64) {
 		pz := sz[ii]
 		m_i := sm[ii]
 		m_i_vec := _brute_splat(m_i)
-		// One vector accumulator per component, reduced once per body instead
-		// of once per tile. The lanes hold different `j`, so the reduction
-		// mixes them; the bisect tree is fixed, hence deterministic.
 		avx := zero
 		avy := zero
 		avz := zero
@@ -1056,8 +876,6 @@ _brute_force_solve :: proc(w: ^ecs.World, bodies: []u32, seconds: f64) {
 			dist_sq := dx * dx + dy * dy + dz * dz
 			dist_sq = simd.max(dist_sq, eps)
 			g_over := g_vec / dist_sq
-			// acc = dir * (G / dist_sq) * m_other; inv folds the sqrt and the
-			// normalisation into the vector unit.
 			dir_scale := (one / simd.sqrt(dist_sq)) * g_over
 			bx := dx * dir_scale
 			by := dy * dir_scale
@@ -1073,8 +891,6 @@ _brute_force_solve :: proc(w: ^ecs.World, bodies: []u32, seconds: f64) {
 		acc_ix := ax[ii] + simd.reduce_add_bisect(avx)
 		acc_iy := ay[ii] + simd.reduce_add_bisect(avy)
 		acc_iz := az[ii] + simd.reduce_add_bisect(avz)
-		// Scalar tail for the last <BRUTE_SIMD_LANES bodies; same cancelled
-		// form so both paths agree.
 		for ; jj < n; jj += 1 {
 			dx := sx[jj] - px
 			dy := sy[jj] - py
@@ -1104,10 +920,6 @@ _brute_force_solve :: proc(w: ^ecs.World, bodies: []u32, seconds: f64) {
 	}
 }
 
-// A brute-collision candidate stores the two positions its bodies hold in the
-// dense `bodies` list, not entity indices. The serial loop resolved pairs in
-// `(ii, jj)` lexicographic order over that list and moved both bodies in place,
-// so the parallel path has to reproduce that order exactly to stay bit-identical.
 _BrutePair :: struct {
 	ii: u32,
 	jj: u32,
@@ -1119,9 +931,6 @@ _brute_pair_less :: proc(x, y: _BrutePair) -> bool {
 	return x.jj < y.jj
 }
 
-// The overlap predicate and the weighted separation are the serial loop's,
-// factored out so the broad phase, the replay's created-contact scan and the
-// fallback cannot drift apart.
 @(private)
 _brute_pairs_overlap :: #force_inline proc(
 	pos: []Position,
@@ -1134,9 +943,6 @@ _brute_pairs_overlap :: #force_inline proc(
 	return dist_sq < radius_sum * radius_sum && dist_sq > 0.000001
 }
 
-// One serial narrow-phase step. Returns true when it displaced the bodies; a
-// pair that has already separated, or that is massless, is not displaced (the
-// serial loop skipped exactly those pairs the same way).
 @(private)
 _brute_apply_pair :: proc(
 	pos: []Position,
@@ -1153,7 +959,6 @@ _brute_apply_pair :: proc(
 	overlap := radius_sum - dist
 	total_mass := f32(f64(mass[a]) + f64(mass[b]))
 	if total_mass == 0 {
-		// Two massless bodies: the weighted separation is 0/0.
 		_warn_zero_mass_once("collision")
 		return false
 	}
@@ -1162,9 +967,6 @@ _brute_apply_pair :: proc(
 	return true
 }
 
-// The original serial O(N^2) pass, kept verbatim as the reference the parallel
-// path must reproduce and as the fallback for a snapshot whose contact list is
-// large enough that the replay's per-resolve rescan would cost more than this.
 @(private)
 _brute_force_collision_serial :: proc(
 	pos: []Position,
@@ -1189,10 +991,6 @@ _BruteBroadData :: struct {
 	chunks:     [][dynamic]_BrutePair,
 }
 
-// One broad-phase work chunk: rows [start, end) of the serial loop, scanning
-// each row's `jj > ii` tail. A chunk is owned by one task, so its list needs no
-// lock; chunk order is fixed by the caller, so merging the lists in order
-// reproduces the serial pair order without a sort.
 @(private)
 _brute_broad_chunk :: proc(chunk_index: int, data: rawptr) {
 	ctx := cast(^_BruteBroadData)data
@@ -1243,16 +1041,6 @@ _brute_heap_pop :: proc(heap: ^[dynamic]_BrutePair) -> _BrutePair {
 	return top
 }
 
-// Parallel brute-force collision. The broad phase scans every pair in parallel
-// and collects the contacts present in the snapshot; the narrow phase then
-// replays the serial loop in its exact `(ii, jj)` order. Because a resolve moves
-// both bodies, it can push one of them into a *new* overlap that the serial loop
-// goes on to resolve in the same row or a later one, so the replay rescans the
-// two moved bodies after every displacement and queues any newly overlapping
-// pair still ahead of the cursor. Testing the initial candidates and the created
-// ones at their own order with the same arithmetic keeps the post-tick positions
-// bit-identical to the serial loop regardless of how the broad phase was
-// scheduled.
 _brute_force_collision :: proc(w: ^ecs.World, bodies: []u32) {
 	pos := ecs.world_pool(w, Position).data[:]
 	radius := ecs.world_pool(w, Radius).data[:]
@@ -1260,7 +1048,7 @@ _brute_force_collision :: proc(w: ^ecs.World, bodies: []u32) {
 	n := len(bodies)
 	if n < 2 {return}
 
-	worker_count := found.parallel_worker_count()
+	worker_count := len(found.default_job_system.workers)
 	if worker_count <= 0 {worker_count = 1}
 	chunk_target := worker_count * found.PARALLEL_CHUNKS_PER_WORKER
 	if chunk_target > n {chunk_target = n}
@@ -1281,8 +1069,8 @@ _brute_force_collision :: proc(w: ^ecs.World, bodies: []u32) {
 		for k in 0 ..< chunk_count {delete(broad.chunks[k])}
 		delete(broad.chunks)
 	}
-	found.job_system_parallel_chunks(
-		found.default_job_system(),
+	found.job_system_parallel_for(
+		&found.default_job_system,
 		_brute_broad_chunk,
 		&broad,
 		chunk_count,
@@ -1291,21 +1079,13 @@ _brute_force_collision :: proc(w: ^ecs.World, bodies: []u32) {
 	total := 0
 	for k in 0 ..< chunk_count {total += len(broad.chunks[k])}
 	if total == 0 {
-		// No contact in the snapshot: the serial loop would test every pair and
-		// move nothing, so the tick is already done.
 		return
 	}
 	if total > n {
-		// Dense snapshot: the replay rescans after every resolve, so a contact
-		// list larger than the body count is cheaper to solve straight through.
-		// Nothing has moved yet, so the plain serial pass is still exact.
 		_brute_force_collision_serial(pos, radius, mass, bodies)
 		return
 	}
 
-	// Exact replay. `tested` makes repeated candidates idempotent: a pair can
-	// enter the heap from several scans, but the serial loop tested each pair
-	// once, so later copies are dropped.
 	heap := make([dynamic]_BrutePair, 0, total)
 	defer delete(heap)
 	for k in 0 ..< chunk_count {
@@ -1314,15 +1094,10 @@ _brute_force_collision :: proc(w: ^ecs.World, bodies: []u32) {
 	tested := make(map[u64]bool, total * 2)
 	defer delete(tested)
 
-	// Undo snapshot for the safety valve, only paid when the snapshot has
-	// contacts.
 	initial := make([]Position, n)
 	defer delete(initial)
 	for k in 0 ..< n {initial[k] = pos[bodies[k]]}
 
-	// The replay may rescan after each of at most `total` initial contacts, but
-	// a displacement can cascade. Cap the rescans at half a serial pass worth of
-	// pair tests; past that the plain serial loop is both faster and known-good.
 	scan_budget := n * n / 2
 	scanned := 0
 	overflow := false
@@ -1340,8 +1115,6 @@ _brute_force_collision :: proc(w: ^ecs.World, bodies: []u32) {
 			break
 		}
 		scanned += 2 * n
-		// Both bodies moved; look for contacts the displacement created, keeping
-		// only pairs the serial cursor has not passed yet.
 		moved := [2]u32{p.ii, p.jj}
 		for mi in moved {
 			m := bodies[mi]
@@ -1370,22 +1143,10 @@ _octree_solve :: proc(state: ^Physic_State, bodies: []u32, seconds: f64) {
 	found.profile_scope_args(
 		"octree.solve",
 		"n=%d theta=%.2f max_r=%.4g workers=%d",
-		{len(bodies), tree.theta, tree.max_radius, found.parallel_worker_count()},
+		{len(bodies), tree.theta, tree.max_radius, len(found.default_job_system.workers)},
 	)
-	// One `[dynamic]Contact` per work chunk: a chunk is executed by exactly one
-	// task, so its list needs no lock, and the per-pair mutex contention that
-	// serialised dense-overlap scenes disappears. The lists are merged into the
-	// (cleared) `state.collision_contacts` after the solve; `_collision_resolve`
-	// still sorts the merged set, so determinism is unchanged.
-	//
-	// `job_system_parallel_chunks` takes the chunk list as the work unit and
-	// derives its own task grouping from it. Sizing the chunk count to
-	// `worker_count * PARALLEL_CHUNKS_PER_WORKER * PARALLEL_MIN_CHUNK` makes
-	// that grouping collapse to the same task granularity `parallel_for` used
-	// (see `job_system_parallel_chunks`), so sparse scenes keep their old
-	// balance while dense ones stop contending.
 	body_count := len(bodies)
-	worker_count := found.parallel_worker_count()
+	worker_count := len(found.default_job_system.workers)
 	if worker_count <= 0 {worker_count = 1}
 	chunk_target :=
 		worker_count * found.PARALLEL_CHUNKS_PER_WORKER * found.PARALLEL_MIN_CHUNK
@@ -1409,8 +1170,8 @@ _octree_solve :: proc(state: ^Physic_State, bodies: []u32, seconds: f64) {
 		delete(data.chunks)
 	}
 
-	found.job_system_parallel_chunks(
-		found.default_job_system(),
+	found.job_system_parallel_for(
+		&found.default_job_system,
 		_octree_solve_chunk,
 		&data,
 		chunk_count,
@@ -1434,8 +1195,6 @@ _OctreeSolveData :: struct {
 	body_count: int,
 }
 
-// Runs every body query in one work chunk, appending contacts to the chunk's
-// private list (nil mutex: this list is owned by this single task).
 _octree_solve_chunk :: proc(chunk_index: int, data: rawptr) {
 	ctx := cast(^_OctreeSolveData)data
 	start := chunk_index * ctx.chunk_size
@@ -1446,7 +1205,6 @@ _octree_solve_chunk :: proc(chunk_index: int, data: rawptr) {
 	}
 }
 
-// Overlapping pair collected during the gravity traversal.
 Contact :: struct {
 	a: u32,
 	b: u32,
@@ -1458,8 +1216,6 @@ _contact_less :: proc(x, y: Contact) -> bool {
 	return x.b < y.b
 }
 
-// Displaces each overlapping pair collected by the gravity traversal. Sorted
-// first so the (order-dependent) resolution is deterministic.
 @(private)
 _collision_resolve :: proc(state: ^Physic_State, w: ^ecs.World) {
 	pos := ecs.world_pool(w, Position).data
@@ -1482,7 +1238,6 @@ _collision_resolve :: proc(state: ^Physic_State, w: ^ecs.World) {
 		overlap := radius_sum - dist
 		total_mass := f32(f64(mass[a]) + f64(mass[b]))
 		if total_mass == 0 {
-			// Two massless bodies: the weighted separation is 0/0.
 			_warn_zero_mass_once("collision")
 			continue
 		}

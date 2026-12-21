@@ -10,23 +10,13 @@ Vec3 :: [3]f32
 
 GRAVITY_CONSTANT :: 6.67430e-11
 
-// Compile-time ceiling for the octree depth. The histogram is a fixed-size
-// array, so the runtime depth (OctTree.max_depth) is clamped to this.
 MAX_DEPTH_CAP :: 48
 DEFAULT_MAX_DEPTH :: MAX_DEPTH_CAP
 DEFAULT_MIN_HALF_SIZE :: 1e-4
 
-// Size of the explicit depth-first stacks used by every traversal in this file
-// (`_calc_force`, `_calc_force_collect`, `_stats_walk`, `_collect_nearby`). The
-// tree is built with `depth <= MAX_DEPTH_CAP` and at most 8 children per node,
-// so a traversal can hold at most `(MAX_DEPTH_CAP + 1) * 8` entries; the
-// assertion below keeps this bound in sync with `MAX_DEPTH_CAP`.
 TRAVERSAL_STACK_SIZE :: 4096
 #assert(TRAVERSAL_STACK_SIZE >= (MAX_DEPTH_CAP + 1) * 8)
 
-// Reported (once) when a traversal stack fills or a query result buffer is too
-// small. Dropping nodes or candidates silently would compute wrong forces or
-// miss contacts, so it is a hard error: logged always, asserted in debug.
 @(private)
 _traversal_overflow_reported: u32
 
@@ -58,17 +48,10 @@ OctTreeNode :: struct {
 	child_count: u32,
 }
 
-// The tree stores entity indices and a view over the component columns, so it
-// survives pool reallocation (unlike the previous pointer list) and can be
-// consumed while entities are being merged away. `order` is the tree's own
-// permuted copy of the body list; node ranges index into it.
 OctTree :: struct {
 	nodes:             []OctTreeNode,
 	order:             []u32,
-	// Octant key (0..7) of the body at the same slot in `order`, cached by the
-	// partition's counting pass so the scatter pass reads an octant instead of
-	// re-gathering the body position. Kept in lockstep with `order` (swapped
-	// together), so node ranges still index `order` exactly as before.
+	// Kept in lockstep with `order`; swapped together.
 	keys:              []u8,
 	view:              Bodies,
 	theta:             f32,
@@ -76,9 +59,8 @@ OctTree :: struct {
 	min_half:          f32,
 	arena:             found.Arena,
 	typical_half:      f32,
-	// Largest body radius at build time, used to inflate the collision query
-	// sphere so a theta-accepted node can never hide a contact. Valid only while
-	// radii stay immutable after spawn (any structural change forces a rebuild).
+	// Build-time max radius; inflates the collision query sphere. Radii must stay
+	// immutable between rebuilds.
 	max_radius:        f32,
 	leaf_obj_hist:     [MAX_DEPTH_CAP + 1]u32,
 	node_count:        int,
@@ -91,11 +73,12 @@ ChildRange :: struct {
 	count: int,
 }
 
-octtree_create :: proc(view: Bodies, theta: f32) -> ^OctTree {
-	return octtree_create_ex(view, theta, DEFAULT_MAX_DEPTH, DEFAULT_MIN_HALF_SIZE)
-}
-
-octtree_create_ex :: proc(view: Bodies, theta: f32, max_depth: int, min_half: f32) -> ^OctTree {
+octtree_create :: proc(
+	view: Bodies,
+	theta: f32,
+	max_depth: int = DEFAULT_MAX_DEPTH,
+	min_half: f32 = DEFAULT_MIN_HALF_SIZE,
+) -> ^OctTree {
 	t := new(OctTree)
 	t.theta = theta
 	t.max_depth = max_depth > 0 ? min(max_depth, MAX_DEPTH_CAP) : DEFAULT_MAX_DEPTH
@@ -113,11 +96,13 @@ octtree_create_ex :: proc(view: Bodies, theta: f32, max_depth: int, min_half: f3
 	return t
 }
 
-octtree_rebuild :: proc(self: ^OctTree, view: Bodies, theta: f32) {
-	octtree_rebuild_ex(self, view, theta, DEFAULT_MAX_DEPTH, DEFAULT_MIN_HALF_SIZE)
-}
-
-octtree_rebuild_ex :: proc(self: ^OctTree, view: Bodies, theta: f32, max_depth: int, min_half: f32) {
+octtree_rebuild :: proc(
+	self: ^OctTree,
+	view: Bodies,
+	theta: f32,
+	max_depth: int = DEFAULT_MAX_DEPTH,
+	min_half: f32 = DEFAULT_MIN_HALF_SIZE,
+) {
 	if self == nil {return}
 	self.theta = theta
 	self.max_depth = max_depth > 0 ? min(max_depth, MAX_DEPTH_CAP) : DEFAULT_MAX_DEPTH
@@ -262,9 +247,6 @@ _partition_bodies :: proc(
 	end := start + count
 	counts: [8]int
 	for i in start ..< end {
-		// Cache the octant in `keys[i]` while counting: the scatter pass below
-		// then permutes the cheap key instead of re-gathering `position[buf[i]]`
-		// (a random access into the position column) to recompute the same value.
 		oct := _get_octant_index(Vec3(position[buf[i]]), center)
 		keys[i] = u8(oct)
 		counts[oct] += 1
@@ -345,8 +327,6 @@ octtree_calc_force :: proc(self: ^OctTree, index: u32, dt: f32) {
 }
 
 _calc_force :: proc(t: ^OctTree, index: u32, theta: f32, dt: f32) {
-	// Every slot read was written first, so skip zero-initialization: this array
-	// is 16 KB and was being memset per body.
 	stack: [TRAVERSAL_STACK_SIZE]u32 = ---
 	stack_count := 1
 	stack[0] = 0
@@ -380,8 +360,6 @@ _calc_force :: proc(t: ^OctTree, index: u32, theta: f32, dt: f32) {
 		dir := node.center_mass - obj_pos
 		dist_sq := dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
 		if dist_sq < 1e-10 {dist_sq = 1e-10}
-		// Squared opening-angle test: (2*half)/dist <= theta is equivalent to
-		// 4*half*half <= theta_sq*dist_sq (dist > 0), avoiding a sqrt per node.
 		if 4 * node.half_size * node.half_size <= theta_sq * dist_sq {
 			if node.mass > 0 && dist_sq > 0.000001 {
 				_apply_gravity(view, index, obj_pos, obj_mass, node.mass, node.center_mass, dt)
@@ -400,12 +378,6 @@ _calc_force :: proc(t: ^OctTree, index: u32, theta: f32, dt: f32) {
 	}
 }
 
-// Like _calc_force, but also appends every overlapping pair (index, other) with
-// other > index to `contacts`. A node accepted by the theta approximation is
-// still descended into when its cell intersects the collision sphere — marked
-// `gravity_done` so the approximation is applied exactly once — so the opening
-// angle can never hide a contact. Gravity results are bit-identical to
-// _calc_force.
 _ForceVisit :: struct {
 	node:         u32,
 	gravity_done: bool,
@@ -422,11 +394,6 @@ _cell_intersects_sphere :: proc(node: ^OctTreeNode, pos: Vec3, radius: f32) -> b
 	return dx * dx + dy * dy + dz * dz <= radius * radius
 }
 
-// Pushes a non-leaf node's children onto the traversal stack. The caller sizes
-// the stack at `TRAVERSAL_STACK_SIZE` (4096), which the `#assert` at the top of
-// this file proves is at least `(MAX_DEPTH_CAP + 1) * 8`; a full stack would
-// drop nodes and silently compute wrong forces, so it is reported as a hard
-// error instead.
 _push_children :: proc(
 	node: ^OctTreeNode,
 	stack: []_ForceVisit,
@@ -489,10 +456,6 @@ _calc_force_collect :: proc(
 					dist_sq := dx * dx + dy * dy + dz * dz
 					radius_sum := f32(view.radius[index]) + f32(view.radius[other])
 					if dist_sq < radius_sum * radius_sum && dist_sq > 0.000001 {
-						// `mutex` is nil when the caller owns `contacts`
-						// outright (one list per work chunk, merged after the
-						// solve); a non-nil mutex keeps the shared-list API
-						// used by serial callers.
 						if mutex == nil {
 							append(contacts, Contact{a = index, b = other})
 						} else {
@@ -516,8 +479,6 @@ _calc_force_collect :: proc(
 		dir := node.center_mass - obj_pos
 		dist_sq := dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
 		if dist_sq < 1e-10 {dist_sq = 1e-10}
-		// Squared opening-angle test: (2*half)/dist <= theta is equivalent to
-		// 4*half*half <= theta_sq*dist_sq (dist > 0), avoiding a sqrt per node.
 		if 4 * node.half_size * node.half_size <= theta_sq * dist_sq {
 			if node.mass > 0 && dist_sq > 0.000001 {
 				_apply_gravity(view, index, obj_pos, obj_mass, node.mass, node.center_mass, dt)
@@ -543,13 +504,6 @@ octtree_calc_force_and_collect :: proc(
 	_calc_force_collect(self, index, self.theta, dt, contacts, mutex)
 }
 
-// Diagnostic tallies for one gravity solve, used by the bench `interactions`
-// mode to size how much of the traversal is near-field (body-body) work — the
-// only part Newton's third law can share symmetrically. `node_accept` counts
-// far-field applications onto an accepted node's center of mass; `body_accept`
-// counts near-field applications onto a leaf body. The split is identical
-// between `_calc_force` and `_calc_force_collect` (gravity results are the
-// same); collision descents add node visits but never gravity applications.
 SolveStats :: struct {
 	nodes_popped:     u64,
 	nodes_descended:  u64,
@@ -562,9 +516,6 @@ SolveStats :: struct {
 	max_leaf_objects: u32,
 }
 
-// Traversal identical to `_calc_force`, but only tallies where `_apply_gravity`
-// would fire. Velocities are never touched, so this is safe to run on a tree
-// being read by the solver.
 octtree_stats :: proc(self: ^OctTree, index: u32, stats: ^SolveStats) {
 	if self == nil || self.nodes == nil {return}
 	_stats_walk(self, index, self.theta, stats)
@@ -600,8 +551,6 @@ _stats_walk :: proc(t: ^OctTree, index: u32, theta: f32, stats: ^SolveStats) {
 		dir := node.center_mass - obj_pos
 		dist_sq := dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
 		if dist_sq < 1e-10 {dist_sq = 1e-10}
-		// Squared opening-angle test: (2*half)/dist <= theta is equivalent to
-		// 4*half*half <= theta_sq*dist_sq (dist > 0), avoiding a sqrt per node.
 		if 4 * node.half_size * node.half_size <= theta_sq * dist_sq {
 			if node.mass > 0 && dist_sq > 0.000001 {stats.node_accept += 1}
 			stats.nodes_culled += 1
@@ -629,9 +578,6 @@ _apply_gravity :: proc(
 	other_pos: Vec3,
 	dt: f32,
 ) {
-	// The force is divided by the accelerated body's mass below; a massless
-	// body would produce 0/0 = NaN. It cannot be accelerated by gravity, so
-	// skip the interaction (and every other body is unaffected).
 	if obj_mass == 0 {
 		_warn_zero_mass_once("gravity")
 		return
@@ -639,18 +585,10 @@ _apply_gravity :: proc(
 	dir := other_pos - obj_pos
 	dist_sq := dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
 	if dist_sq < 0.001 {dist_sq = 0.001}
-	// acc = dir * G * other_mass / r^3. The accelerated body's mass cancels for
-	// positive masses, so this skips the normalize + divide and matches the GPU
-	// kernels' cancelled form (`physics_brute.comp`, `physics_tree.comp`).
 	scale := f32(GRAVITY_CONSTANT * other_mass) / (dist_sq * math.sqrt_f32(dist_sq))
 	view.velocity[index] = Velocity(Vec3(view.velocity[index]) + dir * (scale * dt))
 }
 
-// Appends the entity indices inside `radius` of `pos` into `result` and sets
-// `count` to how many were written. `result` must be large enough for every body
-// the query can return (the callers size it to the body count); a full result
-// buffer or a full traversal stack is reported as a hard error rather than
-// silently dropping candidates (see `_report_traversal_overflow`).
 octtree_collect_nearby :: proc(
 	self: ^OctTree,
 	pos: Vec3,
@@ -670,7 +608,6 @@ _collect_nearby :: proc(
 	result: []u32,
 	count: ^int,
 ) {
-	// See _calc_force: entries are written before they are read.
 	stack: [TRAVERSAL_STACK_SIZE]u32 = ---
 	stack_count := 1
 	stack[0] = 0

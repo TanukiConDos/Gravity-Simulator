@@ -2,10 +2,6 @@ package physics
 
 import ecs "engine:ecs"
 
-// Physics components. They are distinct types so each gets its own pool, and
-// because pools are indexed by entity index the position/velocity/acceleration/
-// mass/radius columns of a body stay aligned without any lookup. `Body` is a tag
-// marking the entities the simulation iterates.
 Position     :: distinct Vec3
 Velocity     :: distinct Vec3
 Acceleration :: distinct Vec3
@@ -17,9 +13,6 @@ Body :: struct {
 	_pad: u8,
 }
 
-// One non-owning view over the body columns plus the live body list. Every field
-// is a borrowed slice header over a pool; no data is copied. Consumers read only
-// the columns they need.
 Bodies :: struct {
 	bodies:   []u32,
 	position: []Position,
@@ -82,10 +75,6 @@ body_view :: proc(w: ^ecs.World) -> Bodies {
 	}
 }
 
-// A body view indexes every column by entity index, so the columns only line up
-// if each body carries all of them. `body_spawn` is the only constructor and
-// adds them together, but a stray `world_remove` would silently break the
-// invariant; check it in debug instead of reading garbage in release.
 @(private)
 _body_view_validate :: proc(w: ^ecs.World, bodies: []u32) {
 	position := ecs.world_pool(w, Position)

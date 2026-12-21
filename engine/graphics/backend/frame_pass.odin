@@ -2,10 +2,6 @@ package vk
 
 import "vendor:vulkan"
 
-// One color output of a frame pass: the target plus how it is loaded/stored and
-// the value it is cleared to. Keeping these separate from Frame_Pass lets the
-// renderer assemble per-frame targets (e.g. the swapchain image) while the pass
-// itself stays static.
 @(private)
 Color_Attachment :: struct {
 	target: Render_Target,
@@ -14,9 +10,6 @@ Color_Attachment :: struct {
 	clear:  vulkan.ClearValue,
 }
 
-// A named render phase: everything between vkCmdBeginRendering and
-// vkCmdEndRendering, plus the pipeline and depth state it uses. It is engine
-// bookkeeping, not a VkRenderPass.
 @(private)
 Frame_Pass :: struct {
 	name:        string,
@@ -37,9 +30,6 @@ frame_pass_create :: proc(name: string, pipeline: Pipeline_ID) -> Frame_Pass {
 	}
 }
 
-// frame_pass_begin opens the rendering scope. Layout transitions are emitted by
-// the frame graph beforehand; this only builds the attachments and sets the
-// dynamic viewport/scissor.
 @(private)
 frame_pass_begin :: proc(
 	cmd: vulkan.CommandBuffer,
@@ -87,8 +77,6 @@ frame_pass_begin :: proc(
 
 	vulkan.CmdBeginRendering(cmd, &render_info)
 
-	// Negative viewport height flips Y in the viewport transform, replacing the
-	// "proj[1][1] *= -1" CPU hack (core since Vulkan 1.1 maintenance1).
 	viewport := vulkan.Viewport{x = 0, y = f32(extent.height), width = f32(extent.width), height = -f32(extent.height), minDepth = 0, maxDepth = 1}
 	vulkan.CmdSetViewport(cmd, 0, 1, &viewport)
 	scissor := vulkan.Rect2D{extent = extent}

@@ -1,14 +1,3 @@
-// GPU Barnes-Hut stage (M2/M3 of docs/gpu_physics.md).
-//
-// Builds the deterministic bench bodies with the octree solver, solves them with
-// the CPU and the GPU backend, compares the velocity updates and contact sets,
-// and reports ms per solve in two scenarios: tree cached (large rebuild
-// interval) and rebuilding every tick (which includes the CPU build and the GPU
-// structure upload). The CPU solve is parallel over the worker pool, unlike the
-// serial brute-force stage.
-//
-// Usage:
-//   odin run bench -o:speed -- gpu-tree [n] [depth] [theta] [ticks] [samples]
 package main
 
 import ecs "engine:ecs"
@@ -48,19 +37,12 @@ _gpu_tree_world :: proc(
 	return w
 }
 
-// One solve the way a tick runs it: begin, gravity, finish. For the tree backend
-// the finish is what reads back the velocities and the contacts; the app's
-// collision pass triggers it the same way.
 _gpu_tree_step :: proc(w: ^ecs.World, dt: f32) {
 	physics.physics_system_begin(w, dt)
 	physics.physics_system_gravity(w, dt)
 	physics.physics_finish_gravity(w)
 }
 
-
-// Median milliseconds of one gravity solve (begin + gravity + finish), matching
-// the brute-force stage: begin contains the rebuild when the interval forces
-// one.
 _gpu_tree_measure :: proc(w: ^ecs.World, ticks: int) -> f64 {
 	dt := f32(SIM_DT)
 	_gpu_tree_step(w, dt)
@@ -75,9 +57,6 @@ _gpu_tree_contact_less :: proc(x, y: physics.Contact) -> bool {
 	return x.b < y.b
 }
 
-// Median of `samples` independent measurements of one solve. When `solver` is
-// set, every sample is preceded by a clock warm-up (GPU samples only; see
-// `_gpu_warm_clocks`).
 _gpu_tree_measure_median :: proc(
 	w: ^ecs.World,
 	ticks, samples: int,
@@ -94,8 +73,6 @@ _gpu_tree_measure_median :: proc(
 	return times[len(times) / 2]
 }
 
-// Both solve outputs live in Velocity when dt = 1, so the same comparison as the
-// brute-force stage applies.
 _gpu_tree_compare :: proc(approx_world, exact_world: ^ecs.World) -> CompareResult {
 	approx_view := physics.body_view(approx_world)
 	exact_view := physics.body_view(exact_world)
@@ -129,7 +106,6 @@ gpu_tree_run :: proc(args: []string) {
 		return
 	}
 
-	// The bench owns the headless compute context; the solver borrows it.
 	compute, compute_ok := vk.compute_init_headless()
 	if !compute_ok {
 		fmt.eprintfln("gpu-tree: cannot create a headless compute context")
@@ -150,8 +126,6 @@ gpu_tree_run :: proc(args: []string) {
 	gpu_world := _gpu_tree_world(n, depth, theta, 1000, physics_gpu.gpu_gravity_backend(solver))
 	defer ecs.world_destroy(gpu_world)
 
-	// Accuracy: one solve with dt = 1 from rest, so the velocity update is the
-	// acceleration and the contacts come from the same traversal.
 	_gpu_zero_velocities(cpu_world)
 	_gpu_zero_velocities(gpu_world)
 	_gpu_tree_step(cpu_world, 1.0)
@@ -183,8 +157,6 @@ gpu_tree_run :: proc(args: []string) {
 	cached_cpu := _gpu_tree_measure_median(cpu_world, ticks, samples)
 	cached_gpu := _gpu_tree_measure_median(gpu_world, ticks, samples, solver, n)
 
-	// Worst case: physics rebuilds the tree every tick, so the GPU path also
-	// re-uploads the structure before each solve.
 	physics.physics_state(cpu_world).rebuild_interval = 0
 	physics.physics_state(gpu_world).rebuild_interval = 0
 	rebuild_cpu := _gpu_tree_measure_median(cpu_world, ticks, samples)
@@ -233,9 +205,6 @@ gpu_tree_run :: proc(args: []string) {
 		len(gpu_contacts),
 		contacts_match,
 	)
-	// The mean is the meaningful gate; the max can be dominated by a body whose
-	// acceleration nearly cancels or by a tight cluster inside one large node,
-	// where the GPU's f32 center of mass (vs the CPU's f64) is the limit.
 	if accuracy.mean > 1e-4 || accuracy.max > 5e-2 || !contacts_match {
 		fmt.eprintfln("gpu-tree: mismatch against the CPU solver")
 		os.exit(1)

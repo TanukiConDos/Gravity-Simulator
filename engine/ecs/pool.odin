@@ -1,19 +1,5 @@
 package ecs
 
-// A component pool is a struct-of-arrays column indexed by `entity.index`. Two
-// pools for different components therefore share one address space: the entry at
-// `data[e.index]` always belongs to the same entity in every pool. That is what
-// keeps the physics hot path free of per-access lookups.
-//
-// `dense` lists the entity indices that hold the component, so iteration never
-// walks empty slots; `dense_pos` maps an index back to its slot in `dense` for
-// O(1) swap-removal.
-//
-// Storage is fixed-capacity once the world is reserved: `data` and `dense_pos`
-// are grown to the world capacity up front and `dense` is reserved to it, so a
-// column never relocates during the simulation. Pool mutation is package-private
-// (only `World` may add/remove/revision); callers read through `pool_has`/
-// `pool_get` or borrow the column slices for iteration.
 POOL_NONE :: u32(0xFFFFFFFF)
 
 Pool :: struct($T: typeid) {
@@ -22,8 +8,6 @@ Pool :: struct($T: typeid) {
 	dense_pos: [dynamic]u32,
 }
 
-// Grows the column to `capacity` and reserves the dense list, so no later
-// `pool_set` can reallocate. Only grows: a smaller capacity is ignored.
 pool_reserve :: proc(p: ^Pool($T), capacity: int) {
 	reserve(&p.dense, capacity)
 	old := len(p.dense_pos)
@@ -73,8 +57,6 @@ pool_has :: proc(p: ^Pool($T), index: u32) -> bool {
 	return int(index) < len(p.dense_pos) && p.dense_pos[index] != POOL_NONE
 }
 
-// Checks the dense/dense_pos bijection and that no entry points outside the
-// column. Invariant checking only; not used in the hot path.
 pool_validate :: proc(p: ^Pool($T)) -> bool {
 	if len(p.data) != len(p.dense_pos) {return false}
 	if len(p.dense) > len(p.dense_pos) {return false}

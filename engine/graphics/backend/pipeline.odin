@@ -7,8 +7,6 @@ import "vendor:vulkan"
 import shader "engine:graphics/shader"
 import spirv "engine:graphics/spirv"
 
-// A descriptor binding merged across every shader stage of the pipeline. The
-// name is borrowed from the reflection that declared it.
 @(private)
 Merged_Descriptor :: struct {
 	set:         u32,
@@ -33,24 +31,15 @@ Pipeline :: struct {
 	set_layouts:  [dynamic]vulkan.DescriptorSetLayout,
 	color_format: vulkan.Format,
 	depth_format: vulkan.Format,
-	// Workgroup size declared by a compute shader; zero for graphics pipelines.
 	workgroup_size: [3]u32,
-	// Stage flags and byte size of the reflected push constant block, zero for
-	// pipelines whose shaders declare none.
 	push_stage:     vulkan.ShaderStageFlags,
 	push_size:      u32,
 	reflections:  [dynamic]spirv.Reflection,
 	descriptors:  [dynamic]Merged_Descriptor,
 }
 
-// Pipeline handles are indices into the registry, so a Frame_Pass can name its
-// pipeline without owning it. The registry replaces the single Renderer.pipeline
-// and is what makes a second pass mechanical to add.
 Pipeline_ID :: distinct u32
 
-// A registered pipeline plus the recipe needed to rebuild it in place. The
-// shader arrays are cloned at registration so a caller's slice literal can go
-// away; hot reload re-runs `pipeline_init`/`pipeline_init_compute` from here.
 @(private)
 Pipeline_Entry :: struct {
 	name:          string,
@@ -63,9 +52,6 @@ Pipeline_Entry :: struct {
 	depth_format:  vulkan.Format,
 }
 
-// Validation hook for a rebuild. Called with the freshly built pipeline before
-// it replaces the live one; returning false keeps the old pipeline. Used to
-// check push-descriptor compatibility against the new reflection.
 @(private)
 Pipeline_Validate_Proc :: proc(user: rawptr, name: string, pipeline: ^Pipeline) -> bool
 
@@ -160,9 +146,6 @@ pipeline_registry_destroy :: proc(self: ^Pipeline_Registry) {
 	self.entries = nil
 }
 
-// pipeline_registry_rebuild rebuilds one entry from its stored recipe and swaps
-// it in place, preserving the Pipeline_ID the frame graph and callers hold. On
-// any failure the live pipeline is left untouched.
 @(private)
 pipeline_registry_rebuild :: proc(
 	self: ^Pipeline_Registry,
@@ -195,8 +178,6 @@ pipeline_registry_rebuild :: proc(
 	return true
 }
 
-// pipeline_registry_rebuild_all rebuilds every registered pipeline. It reports
-// per-entry success so callers can log and keep the rest running.
 @(private)
 pipeline_registry_rebuild_all :: proc(
 	self: ^Pipeline_Registry,
@@ -216,9 +197,6 @@ pipeline_registry_rebuild_all :: proc(
 	return
 }
 
-// pipeline_init builds the whole pipeline from a declarative config: shader
-// modules, vertex input and descriptor set layouts all come from SPIR-V
-// reflection, while the CPU-side buffer structs provide offsets and strides.
 @(private)
 pipeline_init :: proc(
 	gpu: ^GPU,
@@ -338,8 +316,6 @@ pipeline_init :: proc(
 		pDynamicStates    = raw_data(fixed.dynamic_states),
 	}
 
-	// Dynamic rendering: the pipeline declares its attachment formats instead of
-	// referencing a VkRenderPass, so it no longer depends on the swapchain.
 	rendering_info := vulkan.PipelineRenderingCreateInfo{
 		sType                   = .PIPELINE_RENDERING_CREATE_INFO,
 		colorAttachmentCount    = u32(len(color_formats)),
@@ -371,9 +347,6 @@ pipeline_init :: proc(
 	return tmp, true
 }
 
-// pipeline_init_compute builds a compute pipeline from exactly one compute
-// shader. Descriptor set layouts and push constant ranges come from reflection,
-// so the shader interface stays the single source of truth.
 @(private)
 pipeline_init_compute :: proc(gpu: ^GPU, cfg: Compute_Config) -> (result: Pipeline, ok: bool) {
 	log.debugf("[VULKAN] Compute pipeline initialization...")
@@ -440,9 +413,6 @@ pipeline_init_compute :: proc(gpu: ^GPU, cfg: Compute_Config) -> (result: Pipeli
 	return tmp, true
 }
 
-// _push_constant_ranges merges the reflected push constant blocks of every
-// stage. GLSL exposes one block per stage, but merging by offset/size keeps the
-// helper correct for any future layout.
 @(private)
 _push_constant_ranges :: proc(reflections: []spirv.Reflection, out: ^[dynamic]vulkan.PushConstantRange) {
 	for reflection in reflections {
@@ -462,9 +432,6 @@ _push_constant_ranges :: proc(reflections: []spirv.Reflection, out: ^[dynamic]vu
 	}
 }
 
-// _load_shaders loads, reflects and creates modules for every configured shader.
-// The caller owns the result and releases it with _loaded_shaders_destroy (or by
-// moving `reflections` into a Pipeline, which then owns them).
 @(private)
 _Loaded_Shaders :: struct {
 	modules:       [dynamic]vulkan.ShaderModule,
@@ -570,14 +537,12 @@ pipeline_bind_compute :: proc(self: ^Pipeline, cmd: vulkan.CommandBuffer) {
 	vulkan.CmdBindPipeline(cmd, .COMPUTE, self.handle)
 }
 
-// pipeline_push_constants uploads a block that stays within the reflected range.
 pipeline_push_constants :: proc(self: ^Pipeline, cmd: vulkan.CommandBuffer, data: rawptr, size: u32) {
 	assert(size <= self.push_size, "push constant write exceeds the reflected block")
 	assert(self.push_stage != {}, "pipeline has no push constant block")
 	vulkan.CmdPushConstants(cmd, self.layout, self.push_stage, 0, size, data)
 }
 
-// pipeline_descriptor looks up a merged descriptor by its Vulkan location.
 @(private)
 pipeline_descriptor :: proc(self: ^Pipeline, set, binding: u32) -> (Merged_Descriptor, bool) {
 	for descriptor in self.descriptors {
@@ -586,8 +551,6 @@ pipeline_descriptor :: proc(self: ^Pipeline, set, binding: u32) -> (Merged_Descr
 	return {}, false
 }
 
-// _merge_descriptors collapses the per-stage descriptor lists into one list per
-// (set, binding), unioning the stages that consume each binding.
 @(private)
 _merge_descriptors :: proc(reflections: []spirv.Reflection, out: ^[dynamic]Merged_Descriptor) -> bool {
 	for reflection in reflections {
@@ -623,9 +586,6 @@ _merge_descriptors :: proc(reflections: []spirv.Reflection, out: ^[dynamic]Merge
 	return true
 }
 
-// _create_set_layouts builds one push-descriptor set layout per set index found
-// in the shader interface. Unused indices in between become empty layouts so
-// set indices stay stable.
 @(private)
 _create_set_layouts :: proc(
 	gpu: ^GPU,
@@ -678,7 +638,6 @@ _create_shader_module :: proc(gpu: ^GPU, code: []byte) -> vulkan.ShaderModule {
 		pCode    = cast(^u32)(raw_data(code)),
 	}
 	module: vulkan.ShaderModule
-	// Invalid SPIR-V is a programming error, not a runtime condition.
 	vk_assert(vulkan.CreateShaderModule(gpu.device, &create_info, nil, &module), "vkCreateShaderModule")
 	return module
 }

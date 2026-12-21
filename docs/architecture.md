@@ -38,7 +38,7 @@ runs until the window closes.
 ```mermaid
 flowchart TD
     main["main.odin<br/>planet scene + entry point"]
-    app["engine/app<br/>runtime assembly"]
+    app["app/ (root)<br/>runtime assembly"]
     bench["bench/"]
     tests["tests/"]
     game["game/ (shared library)"]
@@ -60,7 +60,6 @@ flowchart TD
     main --> foundation
     app --> physics
     app --> front
-    app --> backend
     app --> ecs
     app --> hot
     app --> pgpu
@@ -104,18 +103,20 @@ flowchart TD
 ```
 
 `engine/foundation` has no engine dependencies (config, arena, file I/O, the job
-pool, the profiler and the fixed-step/free-running loop). `engine/app` is the
-runtime orchestrator: it owns the frame source (`engine/app/frame_source.odin`:
-CPU columns, snapshot claim, pick handoff), the step/frame callbacks
-(`engine/app/loop.odin`), and the window/backend/front bootstrap. `main` supplies
-only the planet scene/setup and the entry point, and calls `app.run`. The front
-never imports a physics package (or `vendor:vulkan`); physics depends on the front,
-which owns the compute context and proxies GPU work to the backend, and on `gfx`
-for the plain handles. No physics package imports the backend or `vendor:vulkan`.
-The backend imports no engine state and never imports the front. `shared` (`gfx`)
-is plain data only. The `bench/` and `tests/` packages are separate binaries that
-drive the same libraries; they open a headless compute context from the backend
-directly.
+pool, the profiler and the fixed-step/free-running loop). The top-level `app/`
+package is the runtime orchestrator built on the engine: it owns the frame source
+(`app/frame_source.odin`: CPU columns, snapshot claim, pick handoff), the
+step/frame callbacks (`app/loop.odin`), and the front window/renderer bootstrap.
+`main` supplies only the planet scene/setup and the entry point, and calls
+`app.run`. The front never imports a physics package (or `vendor:vulkan`); physics
+depends on the front, which owns the compute context and proxies GPU work to the
+backend, and on `gfx` for the plain handles. No physics package imports the
+backend or `vendor:vulkan`. The backend imports no engine state and never imports
+the front. `shared` (`gfx`) is plain data only. Only `engine/graphics/front`
+imports the backend inside `app/` and `engine/`: the front owns the window and
+backend lifecycle behind `graphic.Window` and `graphic.Renderer`. The `bench/` and
+`tests/` packages are separate binaries that drive the same libraries; they open
+a headless compute context from the backend directly.
 
 ## Runtime topology
 
@@ -158,7 +159,7 @@ flowchart TB
     snap -->|"claim latest"| rsched
     rsched -->|"store pick id"| pick
     psched -->|"consume pick"| pick
-    psched <-->|"parallel_for"| workers
+    psched <-->|"job_system_parallel_for"| workers
     rsched -.->|"ready .ANY systems"| workers
     psched -->|"publish"| render_view
     render_view -->|"claim"| rsched
@@ -168,7 +169,7 @@ flowchart TB
   the atomic snapshot `window_pump` publishes.
 - **The physics thread owns every mutation**, including `world_flush`, which
   applies deferred structural changes.
-- **The job pool is shared.** `parallel_for` (solver) and ready `.ANY` systems
+- **The job pool is shared.** `job_system_parallel_for` (solver) and ready `.ANY` systems
   (scheduler) both submit to it, and a blocked thread helps run queued work.
 
 ## Startup sequence
@@ -177,18 +178,17 @@ flowchart TB
 sequenceDiagram
     autonumber
     participant M as main()
-    participant A as engine/app
+    participant A as app/ (root package)
     participant F as foundation
     participant W as ecs.World
     participant P as physics
-    participant B as vk backend
-    participant R as graphic front (Renderer)
+    participant R as graphic front (Window + Renderer)
     participant PG as physics_gpu
     participant T as physics + graphics threads
 
     M->>A: app.run(Desc{title, config_path, setup})
     A->>F: config_load(config_path)
-    A->>F: parallel_init(worker_threads)
+    A->>F: job_system_init(&default_job_system, worker_threads)
     A->>W: world_create()
     A->>M: setup(world, config)
     M->>P: world_reserve + body_spawn(...) — scene / random
@@ -196,9 +196,8 @@ sequenceDiagram
     A->>P: physics_init(world, config)
     A->>W: scheduler_create(job_system)
     A->>P: physics_register_systems(scheduler)
-    A->>B: vk.window_init(1280, 720)
-    A->>B: vk.backend_init(window)
-    A->>R: graphic.renderer_init(backend, window, world)
+    A->>R: graphic.window_init(Window_Spec{title, 1280, 720})
+    A->>R: graphic.renderer_init(window, world) (front owns the backend internally)
     A->>A: frame_source_init(renderer, world)
     A->>R: graphic.graphic_register_systems(scheduler)
     A->>W: scheduler_finalize()
@@ -212,20 +211,33 @@ sequenceDiagram
     A->>W: world_freeze()
     A->>T: foundation.loop_start(callbacks)
     loop until the window closes
-        A->>A: wait_events + pump
+        A->>R: window_wait_events_timeout + window_pump
     end
     A->>T: loop_request_exit(), then loop_stop()
 ```
 
 All pools and resources must exist before `world_freeze`; after it the registries
 are read-only so the two side threads can look values up concurrently (creating a
-pool/resource after freeze is an error).
+pool/resource after freeze is an error). The application `setup` callback runs
+after world creation and before `physics_init`, while the world is not yet frozen:
+it may reserve capacity, create custom pools/resources, and spawn initial bodies;
+`physics_init` then sizes the render snapshot from the final count. Even an empty
+scene must register the `Body` pool because `physics_init` and snapshot sizing
+call `body_count`, which asserts the pool exists. Profiling starts before the job
+pool so LIFO defers destroy the job system first while the profiler context is
+still alive to release worker buffers.
 
 ## Tick and frame lifecycle
 
 The physics thread paces itself with an accumulator and runs zero or more fixed
 steps per wake-up (`MAX_ACCUMULATED_STEPS` caps a slow solver rather than taking
-an unstable step). The graphics thread renders as fast as the swapchain allows.
+an unstable step). `FIXED_STEP_SEC` (1/60) must match `config.target_tickrate`,
+because the adaptive controller's `1000 / tickrate` budget only lines up with the
+real loop rate when both agree. The graphics thread renders as fast as the
+swapchain allows. Either callback returning false stops both loops; each loop
+thread runs with a copy of the descriptor's logger. `job_system_destroy` joins
+workers and clears queue/worker headers so a later re-init cannot append into
+freed memory.
 
 ```mermaid
 sequenceDiagram
@@ -319,9 +331,17 @@ flowchart LR
 ```
 
 The triple buffer is latest-wins and lock-free: the writer never blocks, the
-reader always sees a complete version, and intermediate ticks are skipped. The
-GPU render view is *vended* rather than shared, because a single set could be
-overwritten by solve `T+1` before the frame reading solve `T` completes; see
+reader always sees a complete version, and intermediate ticks are skipped.
+`physics_snapshot_read` slices stay valid only until the next call; when no newer
+version exists the reader re-serves the last count without touching the caller's
+buffer so the renderer can re-upload it instead of drawing stale data. The
+frame source's runtime static columns are behind a mutex because a hot-reloaded
+gameplay layer spawns bodies on the physics thread while the graphics thread
+prepares a frame; `bodies` is draw-order slot→entity, while `radii`/`selected`
+are entity-indexed and sized to the world entity budget so any reused entity
+index has a slot. The GPU render view is *vended* rather than shared, because a
+single set could be overwritten by solve `T+1` before the frame reading solve `T`
+completes; see
 [`gpu_physics.md`](gpu_physics.md). A pick travels back as `gfx.Frame_Result`
 from `backend_draw`; the front passes it to the frame source's pick callback,
 `main` stores it into `Selection_State`, and the physics thread consumes it.

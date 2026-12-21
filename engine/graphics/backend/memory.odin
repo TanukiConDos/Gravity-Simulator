@@ -4,9 +4,6 @@ import "core:log"
 import "core:slice"
 import "vendor:vulkan"
 
-// Minimal block suballocator. Instead of calling vkAllocateMemory once per
-// resource, memory is carved out of large blocks per memory kind. Host-visible
-// blocks are mapped once for their whole lifetime.
 MemoryKind :: enum {
 	DeviceLocal,
 	HostVisible,
@@ -81,8 +78,6 @@ allocator_alloc :: proc(self: ^Allocator, reqs: vulkan.MemoryRequirements, kind:
 	return MemAlloc{block = block, offset = offset, size = reqs.size}, true
 }
 
-// Dedicated allocation (vkAllocateMemory with VkMemoryDedicatedAllocateInfo),
-// which is the recommended path for images.
 @(private)
 allocator_alloc_dedicated :: proc(self: ^Allocator, reqs: vulkan.MemoryRequirements, kind: MemoryKind, image: vulkan.Image = 0, buffer: vulkan.Buffer = 0) -> (mem: MemAlloc, ok: bool) {
 	dedicated_info := vulkan.MemoryDedicatedAllocateInfo{sType = .MEMORY_DEDICATED_ALLOCATE_INFO, image = image, buffer = buffer}
@@ -126,10 +121,6 @@ _allocator_create_block :: proc(self: ^Allocator, kind: MemoryKind, type_bits: u
 		default_size = DEFAULT_DEVICE_BLOCK_SIZE
 	case .HostVisible:
 		required = {.HOST_VISIBLE, .HOST_COHERENT}
-		// Readbacks (pick ID, GPU physics) read mapped memory from the host;
-		// without HOST_CACHED those reads are uncached PCIe accesses and
-		// dominate the transfer. Uploads stay correct, just less
-		// write-combined.
 		preferred = {.HOST_CACHED}
 		default_size = DEFAULT_HOST_BLOCK_SIZE
 	}
@@ -137,8 +128,6 @@ _allocator_create_block :: proc(self: ^Allocator, kind: MemoryKind, type_bits: u
 	memory_type, found := _allocator_find_memory_type(self.physical_device, type_bits, required, preferred)
 	if !found {log.errorf("[VULKAN] No memory type for block (kind=%v)", kind); return nil, false}
 
-	// Dedicated allocations must match the resource's memory requirement exactly;
-	// regular blocks grow to the default block size.
 	size := min_size
 	if dedicated == nil {size = max(min_size, default_size)}
 
@@ -177,8 +166,6 @@ _allocator_destroy_block :: proc(self: ^Allocator, block: ^MemoryBlock) {
 }
 
 @(private)
-// _allocator_find_memory_type picks the first type matching `required`, but
-// returns a type that also matches `preferred` as soon as one exists.
 _allocator_find_memory_type :: proc(
 	physical_device: vulkan.PhysicalDevice,
 	type_bits: u32,
@@ -208,8 +195,6 @@ _align_up :: proc(value, alignment: vulkan.DeviceSize) -> vulkan.DeviceSize {
 	return (value + alignment - 1) & ~(alignment - 1)
 }
 
-// First-fit allocation from the block's free list, splitting the chosen range
-// into an optional head padding and the remaining tail.
 @(private)
 _block_try_alloc :: proc(block: ^MemoryBlock, size, alignment: vulkan.DeviceSize) -> (offset: vulkan.DeviceSize, ok: bool) {
 	for region, i in block.free_list {

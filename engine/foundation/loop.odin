@@ -5,26 +5,13 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
-// The application's two runtime loops: a fixed-step physics thread and a
-// free-running graphics thread. The application supplies the per-step and
-// per-frame work; this package owns pacing, hot-config application, profiling
-// and the thread lifecycle, so no engine module below the app has to know about
-// the simulation's concrete types.
-//
-// `physics_step` and `graphics_frame` return false to stop both loops. They run
-// on their own threads with the logger copied from the descriptor.
-
-// Must match config.target_tickrate: the accumulator paces one step per
-// FIXED_STEP_SEC, so the adaptive controller's cost budget (1000/tickrate)
-// only lines up with the real loop rate when both agree.
+// Must match config.target_tickrate (adaptive budget assumes 60 Hz).
 FIXED_STEP_SEC :: 1.0 / 60.0
 MAX_FRAME_SEC :: 0.25
 MAX_ACCUMULATED_STEPS :: 16
 
 Loop_Step_Proc :: proc(user: rawptr, dt: f32) -> bool
 
-// Called on the physics thread after a hot-reloaded config has been installed,
-// before the next step, so the app can re-apply it to its solver state.
 Loop_Config_Proc :: proc(user: rawptr)
 
 Loop_Desc :: struct {
@@ -56,7 +43,6 @@ loop_start :: proc(desc: Loop_Desc) -> ^Loop {
 	return l
 }
 
-// loop_request_exit asks both threads to finish their current iteration.
 loop_request_exit :: proc(l: ^Loop) {
 	if l == nil {return}
 	sync.atomic_store(&l.exit, true)
@@ -66,19 +52,16 @@ loop_should_exit :: proc(l: ^Loop) -> bool {
 	return l != nil && sync.atomic_load(&l.exit)
 }
 
-// Last measured frame duration in milliseconds.
 loop_frame_time :: proc(l: ^Loop) -> f32 {
 	if l == nil {return 0}
 	return sync.atomic_load(&l.frame_time)
 }
 
-// Mean physics step duration in microseconds over the last batch of updates.
 loop_tick_time :: proc(l: ^Loop) -> f32 {
 	if l == nil {return 0}
 	return sync.atomic_load(&l.tick_time)
 }
 
-// loop_stop requests exit, joins both threads and releases the loop.
 loop_stop :: proc(l: ^Loop) {
 	if l == nil {return}
 	loop_request_exit(l)
@@ -111,8 +94,6 @@ _loop_physics_thread :: proc(th: ^thread.Thread) {
 		last_tick = now
 		if elapsed > MAX_FRAME_SEC {elapsed = MAX_FRAME_SEC}
 
-		// A hot-reloaded config is applied on the only thread that writes the
-		// tuning state, then the app gets a chance to re-read it.
 		if config_apply_pending() && l.desc.config_applied != nil {
 			l.desc.config_applied(l.desc.user)
 		}

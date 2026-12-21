@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Enforce the engine package boundaries.
-#
-#   engine/app orchestrates: app -> physics -> front -> backend
-#   main supplies the application scene/setup and uses engine:app.
-#   physics/gpu records compute work through the front's proxy (graphic.compute_*)
-#   and speaks only the plain seam types of engine/graphics/shared.
-#
-# The front never imports physics; the backend imports no ECS/physics; physics
-# never touches the backend or Vulkan. `engine/foundation` is the base layer and
-# imports no engine modules.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -24,7 +14,6 @@ fail() {
     failed=1
 }
 
-# check <rule> <hint> <pattern> <paths...>
 check() {
     local rule="$1" hint="$2" pattern="$3"
     shift 3
@@ -38,7 +27,7 @@ check() {
 
     case $rc in
         0) fail "$rule" "$hint" "$hits" ;;
-        1) : ;;   # no matches: the rule holds
+        1) : ;;
         *)
             echo "check_layering: rg failed (exit $rc) for: rg -n \"$pattern\" $*" >&2
             exit 2
@@ -47,8 +36,21 @@ check() {
 }
 
 check "package main must not assemble graphics or hot reload itself" \
-      "engine/app owns the runtime; main only supplies the scene/setup" \
+      "app owns the runtime; main only supplies the scene/setup" \
       '^import .*"engine:(graphics|hot|physics/gpu)' main.odin
+
+check "engine packages must not import the application runtime" \
+      "app/ sits above engine/; only main imports the app package" \
+      '^import .*"(engine:app|app|\.\./app)' engine
+
+check "only engine/graphics/front may import the graphics backend" \
+      "app, main and every other engine package go through the front; bench/tests keep the headless backend exception" \
+      '^import .*"engine:graphics/backend' \
+      -g '*.odin' -g '!engine/graphics/front/**' -g '!bench/**' -g '!tests/**' .
+
+check "app and main must stay Vulkan-agnostic" \
+      "all window and graphics work goes through engine:graphics/front" \
+      '^import .*"vendor:vulkan' app main.odin
 
 check "engine/foundation must stay the base layer" \
       "foundation must not import engine modules; move the integration above it" \
@@ -59,7 +61,7 @@ check "engine/graphics/front and engine/graphics/shared must not import vendor:v
       'vendor:vulkan' engine/graphics/front engine/graphics/shared
 
 check "engine/graphics/front must not import the physics packages" \
-      "engine/app owns the frame source; physics never points at the front" \
+      "app owns the frame source; physics never points at the front" \
       '^import .*"engine:physics' engine/graphics/front
 
 check "engine/physics must not import the graphics backend" \
@@ -87,4 +89,4 @@ if [ "$failed" -ne 0 ]; then
     exit 1
 fi
 
-echo "check_layering: OK (engine/app orchestrates: physics -> front -> backend; main supplies the scene)"
+echo "check_layering: OK (app orchestrates: physics -> front -> backend; only the front imports the backend)"

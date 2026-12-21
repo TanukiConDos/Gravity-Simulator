@@ -23,7 +23,7 @@ Read `docs/physics.md` for the full design.
   unstable steps).
 - **Hot-path traversal stacks** (`_calc_force`, `_calc_force_collect`) skip
   zero-initialization: every slot is written before it is read. Keep it that way.
-- The tree is read-only during solve; `parallel_for` splits per-body queries.
+- The tree is read-only during solve; `job_system_parallel_for` splits per-body queries.
 
 Relevant tests: `test_octtree_create`, `test_octtree_depth_cap`,
 `test_octtree_force`, `test_octree_collision`,

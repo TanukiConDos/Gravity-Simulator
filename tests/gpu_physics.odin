@@ -10,8 +10,6 @@ import "core:math/rand"
 import "core:slice"
 import "core:testing"
 
-// Deterministic world for backend comparisons: every call spawns the same
-// bodies in the same order, so entity indices line up between worlds.
 @(private)
 _gpu_world :: proc(n: int, solver: physics.Gravity_Solver) -> ^ecs.World {
 	w := ecs.world_create()
@@ -35,8 +33,6 @@ _gpu_world :: proc(n: int, solver: physics.Gravity_Solver) -> ^ecs.World {
 	return w
 }
 
-// The GPU solver needs a compute device, so the test skips (like the SPIR-V
-// fixture tests) when the headless context cannot be created.
 @(test)
 test_gpu_gravity_matches_cpu :: proc(t: ^testing.T) {
 	compute, compute_ok := vk.compute_init_headless()
@@ -51,7 +47,6 @@ test_gpu_gravity_matches_cpu :: proc(t: ^testing.T) {
 	gpu_world := _gpu_world(64, physics_gpu.gpu_gravity_backend(solver))
 	defer ecs.world_destroy(gpu_world)
 
-	// dt = 1 turns the velocity update into the acceleration.
 	dt := f32(1.0)
 	physics.physics_system_begin(cpu_world, dt)
 	physics.physics_system_gravity(cpu_world, dt)
@@ -65,8 +60,6 @@ test_gpu_gravity_matches_cpu :: proc(t: ^testing.T) {
 	count := min(len(cpu_view.bodies), len(gpu_view.bodies))
 	testing.expect_value(t, count, 64)
 
-	// The GPU evaluates ordered pairs in a different order than the CPU's
-	// third-law loop, so the values agree to f32 rounding, not bit-for-bit.
 	worst: f64
 	for i in 0 ..< count {
 		entity := cpu_view.bodies[i]
@@ -86,10 +79,6 @@ test_gpu_gravity_matches_cpu :: proc(t: ^testing.T) {
 	testing.expectf(t, worst < 1e-3, "max relative acceleration error %.3e", worst)
 }
 
-// Deterministic world for the Barnes-Hut comparison: random bodies plus two
-// overlapping clusters whose pairs the fold must find through theta-accepted
-// nodes. The tree rebuilds every tick (interval 0), so the structure upload runs
-// too.
 @(private)
 _gpu_tree_world :: proc(solver: physics.Gravity_Solver) -> ^ecs.World {
 	w := ecs.world_create()
@@ -108,7 +97,6 @@ _gpu_tree_world :: proc(solver: physics.Gravity_Solver) -> ^ecs.World {
 			12371e3,
 		)
 	}
-	// Radius sum is 2 * 12371e3, so neighbours at 1e7 overlap.
 	for i in 0 ..< 8 {
 		physics.body_spawn(w, {f32(i) * 1e7, 0, 0}, {0, 0, 0}, 6e27, 12371e3)
 	}
@@ -126,9 +114,6 @@ _gpu_tree_world :: proc(solver: physics.Gravity_Solver) -> ^ecs.World {
 	return w
 }
 
-// The GPU Barnes-Hut port has to reproduce the CPU traversal's acceleration
-// (to f32 rounding) and its exact contact set: the fold, the opening angle and
-// the overlap test all run on the same tree.
 @(test)
 test_gpu_tree_matches_cpu :: proc(t: ^testing.T) {
 	compute, compute_ok := vk.compute_init_headless()
@@ -143,7 +128,6 @@ test_gpu_tree_matches_cpu :: proc(t: ^testing.T) {
 	gpu_world := _gpu_tree_world(physics_gpu.gpu_gravity_backend(solver))
 	defer ecs.world_destroy(gpu_world)
 
-	// dt = 1 turns the velocity update into the acceleration.
 	dt := f32(1.0)
 	physics.physics_system_begin(cpu_world, dt)
 	physics.physics_system_gravity(cpu_world, dt)
@@ -184,8 +168,6 @@ test_gpu_tree_matches_cpu :: proc(t: ^testing.T) {
 	}
 }
 
-// One leaf of a built tree, canonicalized for comparison: the body set is
-// sorted, so the GPU's atomic scatter order does not matter.
 @(private)
 _Leaf_Record :: struct {
 	depth:     int,
@@ -203,13 +185,6 @@ _leaf_record_less :: proc(a, b: _Leaf_Record) -> bool {
 	return a.half_size < b.half_size
 }
 
-// The GPU build must reproduce the CPU tree cell for cell: same leaf cells
-// (center, half, depth), same body sets and the same metrics. Only node ids and
-// the order inside a leaf may differ.
-
-// The GPU build must reproduce the CPU tree cell for cell: same leaf cells
-// (center, half, depth), same body sets and the same metrics. Only node ids and
-// the order inside a leaf may differ.
 @(test)
 test_gpu_tree_build_matches_cpu :: proc(t: ^testing.T) {
 	compute, compute_ok := vk.compute_init_headless()
@@ -224,8 +199,6 @@ test_gpu_tree_build_matches_cpu :: proc(t: ^testing.T) {
 	gpu_world := _gpu_tree_world(physics_gpu.gpu_gravity_backend(solver))
 	defer ecs.world_destroy(gpu_world)
 
-	// begin builds the tree: CPU builder for the first world, GPU build for the
-	// second.
 	physics.physics_system_begin(cpu_world, 1.0)
 	physics.physics_system_begin(gpu_world, 1.0)
 
@@ -283,8 +256,6 @@ test_gpu_tree_build_matches_cpu :: proc(t: ^testing.T) {
 			},
 		)
 	}
-	// CPU leaves do not carry their depth; recompute it from the half size
-	// relative to the root (each level halves the cell size exactly).
 	root_half := cpu_tree.nodes[0].half_size
 	for &r in cpu_records {
 		depth := 0
@@ -349,7 +320,6 @@ test_gpu_tree_build_matches_cpu :: proc(t: ^testing.T) {
 	}
 }
 
-// Runs one hooked solve to completion; the backend publishes a render view.
 @(private)
 _gpu_solve_once :: proc(w: ^ecs.World, dt: f32) {
 	physics.physics_system_begin(w, dt)
@@ -357,10 +327,6 @@ _gpu_solve_once :: proc(w: ^ecs.World, dt: f32) {
 	physics.physics_finish_gravity(w)
 }
 
-// The render-view vending protocol: the solver only writes a set whose previous
-// reader has completed, and skips publishing entirely (without blocking) when no
-// set is free. The solve timeline stands in as the frame timeline so released
-// values gate on real completion.
 @(test)
 test_gpu_render_set_vending :: proc(t: ^testing.T) {
 	compute, compute_ok := vk.compute_init_headless()
@@ -376,15 +342,12 @@ test_gpu_render_set_vending :: proc(t: ^testing.T) {
 
 	dt := f32(1.0)
 	used: [physics_gpu.RENDER_VIEW_SETS]bool
-	// Each solve publishes one set; claim it and release it with a frame value
-	// that only the third solve reaches, so the next solve must take a new set.
 	for i in 0 ..< physics_gpu.RENDER_VIEW_SETS {
 		_gpu_solve_once(w, dt)
 		view, ok := physics_gpu.gpu_gravity_render_view(solver)
 		if !testing.expectf(t, ok, "solve %d did not publish a view", i) {return}
 		testing.expectf(t, !used[view.set], "solve %d reused unsignalled set %d", i, view.set)
 		used[view.set] = true
-		// All three offsets land on the same value, V2 + 1.
 		offset := u64(physics_gpu.RENDER_VIEW_SETS - i)
 		physics_gpu.gpu_gravity_release_render_view(solver, view, view.value + offset)
 	}
@@ -392,8 +355,6 @@ test_gpu_render_set_vending :: proc(t: ^testing.T) {
 		testing.expectf(t, u, "set %d was never published", i)
 	}
 
-	// The next solve finds every set unsignalled: it must run (velocities change)
-	// but not write any set or publish a view.
 	vel_before := physics.Vec3(physics.body_view(w).velocity[0])
 	_gpu_solve_once(w, dt)
 	vel_after := physics.Vec3(physics.body_view(w).velocity[0])
@@ -416,8 +377,6 @@ test_gpu_render_set_vending :: proc(t: ^testing.T) {
 		)
 	}
 
-	// That solve advanced the timeline past the releases, so the sets are
-	// reusable and the next solve publishes again.
 	_gpu_solve_once(w, dt)
 	if _, ok := physics_gpu.gpu_gravity_render_view(solver); !testing.expect(t, ok, "sets were not reusable after their frames completed") {
 		return

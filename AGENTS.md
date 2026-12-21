@@ -68,13 +68,15 @@ scripts/check_layering.sh
 
 It fails if the front or `shared` package mentions `vendor:vulkan`, if the front
 imports a physics package, if the backend imports `ecs`/`physics` or mentions
-`graphics/front`, or if the physics core imports the graphics front.
+`graphics/front`, if the physics core imports the graphics front, or if anything
+outside `engine/graphics/front` in `app/` and `engine/` imports the backend.
 
 ## Project Structure
 
 ```
 .
 ├── main.odin                # Planet app: scene JSON loader, initial bodies, entry point
+├── app/                     # Application runtime: front window/renderer, frame source, loops
 ├── config.json              # Simulation configuration (edit by hand)
 ├── bench/                   # Octree parameter sweep (results in bench/results/)
 ├── docs/                    # Deeper design notes (read on demand)
@@ -86,7 +88,6 @@ imports a physics package, if the backend imports `ecs`/`physics` or mentions
 │   ├── spirv/               # SPIR-V reflection (CPU only, no Vulkan calls)
 │   ├── shader/              # GLSL sources, compiled SPIR-V + build scripts
 │   └── frame_graph.json     # Frame graph structure (loaded by the backend)
-├── engine/app/              # Runtime assembly: window/backend/front, frame source, loops
 ├── engine/ecs/              # Entity-component-system core
 ├── engine/hot/              # package hot: reload watchers + gameplay .so loader
 ├── engine/game_api/         # Game_Context/Game_Api ABI for hot gameplay
@@ -100,13 +101,17 @@ imports a physics package, if the backend imports `ecs`/`physics` or mentions
 ```
 
 `engine/graphics` is split into `shared` (`gfx`), `front` (`graphic`) and `backend`
-(`vk`): `front -> backend -> shared`. `engine/app` is the runtime orchestrator: it
-owns the frame-source adapter, registers it and the optional GPU producer with the
+(`vk`): `front -> backend -> shared`. The top-level `app/` package is the runtime
+orchestrator built on the engine: it owns the front window/renderer bootstrap,
+the frame-source adapter, registers it and the optional GPU producer with the
 front, and runs the fixed-step/free-running loops. `main` supplies only the
 application scene/initial bodies and the entry point. The front never imports a
 physics package; the backend imports no ECS/physics state. `physics/gpu` records
 its GPU work through the front's compute proxy (`graphic.compute_*`) using only
 the plain `gfx` handles: no physics package imports the backend or `vendor:vulkan`.
+Only `engine/graphics/front` imports the backend or `vendor:vulkan`; `app/`,
+`main` and the other engine packages stay backend/Vulkan-agnostic (`bench/` and
+`tests/` keep the headless backend exception).
 
 ## Configuration
 

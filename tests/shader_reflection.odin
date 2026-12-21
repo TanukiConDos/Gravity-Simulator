@@ -124,7 +124,6 @@ test_spirv_compute_reflection :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, len(reflection.descriptors), 2)
 	if len(reflection.descriptors) == 2 {
-		// Descriptors are reported in declaration order, not by binding.
 		seen := [2]bool{}
 		for descriptor in reflection.descriptors {
 			testing.expect_value(t, descriptor.set, u32(0))
@@ -146,8 +145,6 @@ test_spirv_compute_reflection :: proc(t: ^testing.T) {
 
 @(test)
 test_spirv_rejects_invalid_modules :: proc(t: ^testing.T) {
-	// Malformed modules are logged at error level, which the test runner counts
-	// as a failure; silence the logger while exercising the rejection paths.
 	previous := context.logger
 	context.logger.lowest_level = .Fatal
 	defer context.logger = previous

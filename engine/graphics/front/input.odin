@@ -9,10 +9,6 @@ MOVE_SPEED   :: 500.0
 @(private)
 ROTATE_SPEED :: 1.0
 
-// RENDER-phase system: updates the Camera resource from the keyboard and turns
-// left-click edges into pick requests. The graphics thread never calls GLFW; it
-// reads the snapshot the main thread publishes in `vk.window_pump` (through the
-// world resource `Window_Ref`).
 @(private)
 input_system :: proc(w: ^ecs.World, delta_seconds: f32) -> bool {
 	ref := ecs.world_resource(w, Window_Ref)
@@ -25,9 +21,6 @@ input_system :: proc(w: ^ecs.World, delta_seconds: f32) -> bool {
 	return true
 }
 
-// Each field is atomic, so a tear across fields only ever mixes two adjacent
-// pumps. `fb_valid` is stored last by the publisher, so a reader that sees
-// `true` also sees a complete framebuffer size.
 @(private)
 _input_snapshot :: proc(input: ^gfx.Input_State) -> gfx.Input_State {
 	return gfx.Input_State{
@@ -41,8 +34,6 @@ _input_snapshot :: proc(input: ^gfx.Input_State) -> gfx.Input_State {
 	}
 }
 
-// Edge-triggered: a pick is requested only on the press, so the readback never
-// stalls the graphics thread for every frame the button is held.
 @(private)
 _input_pick :: proc(w: ^ecs.World, input: gfx.Input_State) {
 	req := ecs.world_resource(w, Pick_Request)

@@ -8,13 +8,6 @@ import "core:log"
 import "core:strings"
 import "core:time"
 
-// Shader hot reload. The main thread owns the watches and runs `glslc`; the
-// graphics and physics threads consume the reload requests at their next safe
-// point (frame start and solve start respectively). Compiling here keeps the
-// render thread from blocking on the toolchain during a frame.
-//
-// When glslc is unavailable the watcher falls back to the compiled `.spv` files,
-// so running `engine/graphics/shader/build.sh` in another terminal still works.
 RELOAD_POLL_MS :: 250.0
 
 Reload :: struct {

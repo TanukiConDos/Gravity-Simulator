@@ -47,8 +47,6 @@ _snapshot_reader_main :: proc(t: ^thread.Thread) {
 			len(ctx.buf),
 		)
 		if n == 0 {
-			// Once a version exists, reads must keep serving it (re-serving the
-			// last data); a 0 would leave the renderer with a stale buffer.
 			if sync.atomic_load(ctx.had_data) != 0 {ctx.bad^ = true}
 			continue
 		}
@@ -64,7 +62,6 @@ _snapshot_reader_main :: proc(t: ^thread.Thread) {
 	}
 }
 
-// A single publish is visible to a read, and the published version is complete.
 @(test)
 test_snapshot_roundtrip :: proc(t: ^testing.T) {
 	w := ecs.world_create()
@@ -89,16 +86,11 @@ test_snapshot_roundtrip :: proc(t: ^testing.T) {
 		testing.expect_value(t, buf[i].x, f32(7))
 	}
 
-	// A second read with no new publish must still report the version (and leave
-	// the caller's data intact) so the renderer can re-upload it instead of
-	// drawing a stale buffer.
 	n2 := physics.physics_snapshot_read(snapshot, raw_data(buf[:]), nil, len(buf))
 	testing.expect_value(t, n2, 4)
 	testing.expect_value(t, buf[3].x, f32(7))
 }
 
-// A reader must never observe a torn publish: every snapshot it claims is one
-// consistent version (all x equal to the same value).
 @(test)
 test_snapshot_concurrent_reader :: proc(t: ^testing.T) {
 	w := ecs.world_create()

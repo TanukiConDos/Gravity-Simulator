@@ -8,17 +8,8 @@ import "core:strings"
 import found "engine:foundation"
 import "vendor:vulkan"
 
-// Path to the declarative frame graph, loaded once at renderer init.
 @(private)
 FRAME_GRAPH_PATH :: "engine/graphics/frame_graph.json"
-
-// Data-driven render graph. `frame_graph.json` declares the resources and passes
-// of a frame; this module loads it, works out the dependencies and, each frame,
-// walks the resulting order emitting the layout transitions and rendering scopes.
-// Pass names are bound to recording procs by the renderer through callbacks, so
-// the JSON owns the structure and the code owns the draw calls.
-
-// ---- handles ----
 
 @(private)
 Fg_Resource_Id :: distinct u32
@@ -56,8 +47,6 @@ Fg_Output_Kind :: enum {
 	depth,
 	transfer,
 }
-
-// ---- parsed definition ----
 
 @(private)
 _Fg_Resource_Def :: struct {
@@ -112,8 +101,6 @@ _Fg_Def :: struct {
 	passes:    []_Fg_Pass_Def              `json:"passes"`,
 }
 
-// ---- runtime model ----
-
 @(private)
 Fg_Resource :: struct {
 	name:         string,
@@ -164,8 +151,6 @@ Fg_Pass :: struct {
 	deps:          [dynamic]Fg_Pass_Id,
 }
 
-// A resource resolved for the current frame: either an imported/transient
-// texture or an imported buffer.
 @(private)
 Fg_Resolved :: struct {
 	target:    Render_Target,
@@ -195,7 +180,6 @@ Frame_Graph :: struct {
 	pass_index:     map[string]Fg_Pass_Id,
 	disabled:       map[string]bool,
 
-	// Per-frame execution state, indexed by resource.
 	resolved:    [dynamic]Fg_Resolved,
 	layout:      [dynamic]vulkan.ImageLayout,
 	last_stage:  [dynamic]vulkan.PipelineStageFlags2,
@@ -210,8 +194,6 @@ Frame_Graph :: struct {
 	record:       Fg_Record_Proc,
 	record_user:  rawptr,
 }
-
-// ---- parsing helpers ----
 
 @(private)
 _fg_usage_bit :: proc(name: string) -> (Fg_Usage_Bit, bool) {
@@ -288,7 +270,6 @@ _fg_is_integer_format :: proc(format: vulkan.Format) -> bool {
 	return format == .R32_UINT || format == .R32_SINT || format == .R16_UINT || format == .R8_UINT || format == .R32G32_UINT
 }
 
-// Clear value from the JSON array, interpreted per attachment kind and format.
 @(private)
 _fg_clear_value :: proc(kind: Fg_Output_Kind, format: vulkan.Format, clear: []f32) -> vulkan.ClearValue {
 	if kind == .depth {
@@ -305,8 +286,6 @@ _fg_clear_value :: proc(kind: Fg_Output_Kind, format: vulkan.Format, clear: []f3
 	}
 	return vulkan.ClearValue{color = vulkan.ClearColorValue{float32 = c}}
 }
-
-// ---- loading ----
 
 @(private)
 frame_graph_load :: proc(
@@ -337,13 +316,9 @@ frame_graph_load :: proc(
 		pass_index     = make(map[string]Fg_Pass_Id),
 		disabled       = make(map[string]bool),
 	}
-	// Hot reload re-parses this file while the app runs: a malformed graph must
-	// release whatever it allocated before returning to the caller.
 	committed := false
 	defer if !committed {frame_graph_destroy(&fg)}
 
-	// Resources. Names are sorted so the runtime order (and thus barrier order)
-	// is deterministic regardless of map iteration order.
 	names := make([dynamic]string, 0, len(def.resources))
 	defer delete(names)
 	for name in def.resources {append(&names, name)}
@@ -392,7 +367,6 @@ frame_graph_load :: proc(
 		fg.resource_index[res.name] = Fg_Resource_Id(len(fg.resources) - 1)
 	}
 
-	// Passes.
 	for pdef in def.passes {
 		pass := Fg_Pass {
 			name          = strings.clone(pdef.name),
@@ -479,7 +453,6 @@ frame_graph_load :: proc(
 			append(&pass.bindings, Fg_Binding{set = bdef.set, binding = bdef.binding, resource = res, usage = usage})
 		}
 
-		// depth state comes from the pass's depth output, if any
 		for output in pass.outputs {
 			if output.kind == .depth {
 				pass.frame_pass.depth_load = output.load
@@ -492,7 +465,6 @@ frame_graph_load :: proc(
 		fg.pass_index[pass.name] = Fg_Pass_Id(len(fg.passes) - 1)
 	}
 
-	// Resolve pipelines and validate the static structure once.
 	for &pass in fg.passes {
 		if pass.kind != .graphics {continue}
 		id, found := pipeline_registry_find(pipelines, pass.pipeline_name)
@@ -504,7 +476,6 @@ frame_graph_load :: proc(
 		pass.frame_pass.pipeline = id
 	}
 
-	// One writer per resource, and every dependency edge must exist.
 	writer := make([]i32, len(fg.resources))
 	defer delete(writer)
 	for &w in writer {w = -1}
@@ -586,8 +557,6 @@ fg_buffer :: proc(fg: ^Frame_Graph, name: string) -> vulkan.Buffer {
 	return fg.resolved[int(ri)].buffer
 }
 
-// ---- execution ----
-
 @(private)
 _fg_barrier :: proc(
 	fg: ^Frame_Graph,
@@ -623,9 +592,6 @@ _fg_ensure_transient :: proc(fg: ^Frame_Graph, resource: Fg_Resource_Id, frame: 
 		width  = max(u32(f32(extent.width) * fg.resources[i].scale), 1),
 		height = max(u32(f32(extent.height) * fg.resources[i].scale), 1),
 	}
-	// Compare against the target owned by this frame, not fg.resolved: that is
-	// shared across frames in flight, so after the first frame resized its
-	// transient the others would see the new extent and keep their stale one.
 	if fg.transients[i].created[frame] && fg.transients[i].targets[frame].extent == scaled {
 		return true
 	}
@@ -649,9 +615,6 @@ _fg_ensure_transient :: proc(fg: ^Frame_Graph, resource: Fg_Resource_Id, frame: 
 	return true
 }
 
-// frame_graph_execute runs the frame: it culls disabled/unused passes, sorts the
-// rest, resolves resources, emits the derived barriers and opens each rendering
-// scope around the registered record callback.
 @(private)
 frame_graph_execute :: proc(
 	fg: ^Frame_Graph,
@@ -665,7 +628,6 @@ frame_graph_execute :: proc(
 		fg.last_access[i] = {}
 	}
 
-	// Resolve imports and transients.
 	for &res, i in fg.resources {
 		if res.external != "" {
 			if fg.resolve == nil {continue}
@@ -702,7 +664,6 @@ frame_graph_execute :: proc(
 			case .sampled:
 				_fg_barrier(fg, cmd, input.resource, .SHADER_READ_ONLY_OPTIMAL, {.FRAGMENT_SHADER}, {.SHADER_SAMPLED_READ})
 			case:
-				// Other accesses are not read dependencies.
 			}
 		}
 		for binding in pass.bindings {
@@ -717,7 +678,6 @@ frame_graph_execute :: proc(
 			case .depth:
 				_fg_barrier(fg, cmd, output.resource, .DEPTH_ATTACHMENT_OPTIMAL, {.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS}, {.DEPTH_STENCIL_ATTACHMENT_WRITE})
 			case .transfer:
-				// Buffer writes need no image barrier here.
 			}
 		}
 
@@ -750,8 +710,6 @@ frame_graph_execute :: proc(
 		}
 	}
 
-	// Imported textures settle into their declared final layout (e.g. the
-	// swapchain image becomes presentable).
 	for &res, i in fg.resources {
 		if res.kind != .texture || res.final_layout == .UNDEFINED {continue}
 		if fg.resolved[i].target.image == 0 {continue}
@@ -760,8 +718,6 @@ frame_graph_execute :: proc(
 	return true
 }
 
-// _fg_order culls passes whose output nobody consumes and returns a topological
-// order of the rest (stable by declaration index).
 @(private)
 _fg_order :: proc(fg: ^Frame_Graph) -> (order: [dynamic]Fg_Pass_Id, ok: bool) {
 	n := len(fg.passes)

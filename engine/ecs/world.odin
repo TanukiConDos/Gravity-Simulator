@@ -3,36 +3,19 @@ package ecs
 import found "engine:foundation"
 import "core:log"
 
-// The world owns the entity registry and every component pool and resource.
-// Pools and resources are keyed by `typeid` and reached through the generic
-// accessors below; systems cache the returned pointer and never look it up in a
-// hot loop.
-//
-// Threading: the world is not synchronised. One thread owns it at a time. In this
-// engine the physics thread owns the simulation components and the graphics
-// thread only reads a snapshot resource, matching the pre-ECS ownership model.
-// `world_reserve` + `world_freeze` formalise that split: all pools and resources
-// are registered during setup, and after freeze the registries are read-only so
-// the two threads may look values up concurrently.
 World :: struct {
 	generations:   [dynamic]u32,
 	alive:         [dynamic]bool,
 	free:          [dynamic]u32,
 	alive_count:   int,
-	// Entity index budget set by `world_reserve`; 0 means unlimited until freeze.
 	capacity:      int,
 	frozen:        bool,
-	// Bumped on structural changes only (spawn/despawn/component add/remove),
-	// never on value updates. Physics uses it to know when its octree is stale.
 	revision:      u64,
 	pools:         map[typeid]Pool_Entry,
 	resources:     map[typeid]Resource_Entry,
 	deferred:      [dynamic]Deferred,
 }
 
-// A queued structural change: despawn, component write or component removal.
-// `data` is an owned heap copy for `.SET` (released by `apply`); `apply` carries
-// the concrete component type across the type erasure the queue needs.
 @(private)
 Deferred_Kind :: enum {
 	DESPAWN,
@@ -86,12 +69,6 @@ world_destroy :: proc(w: ^World) {
 	free(w)
 }
 
-// --- Capacity ------------------------------------------------------------
-
-// Reserves room for `max_entities` live entities. Pools created afterwards are
-// sized automatically; pools that already exist are grown here. Only grows, and
-// is a no-op once the world is frozen: a resize after freeze would relocate the
-// columns that systems are iterating.
 world_reserve :: proc(w: ^World, max_entities: int) {
 	if max_entities <= w.capacity {return}
 	if w.frozen {
@@ -103,33 +80,21 @@ world_reserve :: proc(w: ^World, max_entities: int) {
 		return
 	}
 	w.capacity = max_entities
-	// Reserve the registry but let `world_spawn` grow the logical length as
-	// entities appear, so an index is always `len(generations)` and the arrays
-	// cover exactly the indices in use up to the capacity.
 	reserve(&w.generations, max_entities)
 	reserve(&w.alive, max_entities)
 	reserve(&w.free, max_entities)
 	for _, entry in w.pools {entry.reserve(entry.ptr, max_entities)}
 }
 
-// Freezes the world for concurrent use: no new pool or resource may be created
-// and columns may not be grown. Call once after every pool/resource used by the
-// threads has been registered, before starting them.
 world_freeze :: proc(w: ^World) {
 	w.frozen = true
 }
-
-// --- Pools ---------------------------------------------------------------
 
 world_pool :: proc(w: ^World, $T: typeid) -> ^Pool(T) {
 	if entry, ok := w.pools[typeid_of(T)]; ok {
 		return cast(^Pool(T))entry.ptr
 	}
 	if w.frozen {
-		// A new pool after freeze means the component was not registered during
-		// setup, so creating it here can race with the other thread. Refuse and
-		// return nil: callers either nil-check or assert (a missing pool is a
-		// setup bug, not a value to silently allocate).
 		log.errorf("[ECS] new pool %v requested after world_freeze", typeid_of(T))
 		return nil
 	}
@@ -169,12 +134,6 @@ _pool_entry_validate :: proc($T: typeid) -> proc(ptr: rawptr) -> bool {
 	return proc(ptr: rawptr) -> bool {return pool_validate(cast(^Pool(T))ptr)}
 }
 
-// --- Resources -----------------------------------------------------------
-
-// Singletons that are not per-entity data (camera, snapshot, tunables). The
-// first call creates the value zeroed and records `destroy`; later calls return
-// the same pointer. `destroy` receives the raw allocation and is responsible for
-// releasing any memory the resource owns.
 world_resource :: proc(
 	w: ^World,
 	$T: typeid,
@@ -184,9 +143,6 @@ world_resource :: proc(
 		return cast(^T)entry.ptr
 	}
 	if w.frozen {
-		// Same rule as `world_pool`: never create a resource after freeze, or it
-		// could race with the other thread. Return nil so the caller fails
-		// cleanly (assert) instead of using an unsynchronised allocation.
 		log.errorf("[ECS] new resource %v requested after world_freeze", typeid_of(T))
 		return nil
 	}
@@ -204,8 +160,6 @@ world_resource :: proc(
 _resource_entry_destroy :: proc($T: typeid) -> proc(ptr: rawptr) {
 	return proc(ptr: rawptr) {free(ptr)}
 }
-
-// --- Entities ------------------------------------------------------------
 
 world_spawn :: proc(w: ^World) -> Entity {
 	if !_structural_allowed("world_spawn") {return ENTITY_NONE}
@@ -236,17 +190,12 @@ world_is_alive :: proc(w: ^World, e: Entity) -> bool {
 	) < len(w.alive) && w.alive[e.index] && w.generations[e.index] == e.generation
 }
 
-// Despawns are deferred: systems may call this while iterating pools, and the
-// slots are only recycled at `world_flush`, so nothing aliases a live entity
-// mid-tick. The pending operations are visible to the owner thread only.
 world_despawn :: proc(w: ^World, e: Entity) {
 	if !_structural_allowed("world_despawn") {return}
 	if !world_is_alive(w, e) {return}
 	append(&w.deferred, Deferred{entity = e, kind = .DESPAWN})
 }
 
-// Structural changes (spawn/despawn/add/remove components) are only safe on the
-// world's owner thread. Job tasks can run any `.ANY` system, so reject them.
 @(private)
 _structural_allowed :: proc(op: string) -> bool {
 	if found.in_job_task() {
@@ -259,8 +208,6 @@ _structural_allowed :: proc(op: string) -> bool {
 	return true
 }
 
-// Queues a component write for the next `world_flush`. Use this to add a
-// component while iterating a view; `world_set` would relocate `dense` under it.
 world_defer_set :: proc(w: ^World, e: Entity, value: $T) {
 	if !_structural_allowed("world_defer_set") {return}
 	if !world_is_alive(w, e) {return}
@@ -278,7 +225,6 @@ world_defer_set :: proc(w: ^World, e: Entity, value: $T) {
 	)
 }
 
-// Queues a component removal for the next `world_flush`.
 world_defer_remove :: proc(w: ^World, e: Entity, $T: typeid) {
 	if !_structural_allowed("world_defer_remove") {return}
 	if !world_is_alive(w, e) {return}
@@ -299,9 +245,6 @@ _deferred_remove :: proc($T: typeid) -> proc(w: ^World, e: Entity, data: rawptr)
 	return proc(w: ^World, e: Entity, data: rawptr) {world_remove(w, e, T)}
 }
 
-// Applies every deferred despawn/component change in submission order, then
-// clears the queue. Called by the owner thread (the physics loop) at the end of
-// a tick.
 world_flush :: proc(w: ^World) {
 	if !_structural_allowed("world_flush") {return}
 	if len(w.deferred) == 0 {return}
@@ -323,15 +266,11 @@ _apply_despawn :: proc(w: ^World, e: Entity) {
 	w.alive[e.index] = false
 	w.alive_count -= 1
 	w.revision += 1
-	// Retire a slot whose generation would wrap: reusing it would let a stale
-	// handle alias the next occupant.
 	if w.generations[e.index] == MAX_U32 {return}
 	w.generations[e.index] += 1
 	append(&w.free, e.index)
 }
 
-// Verifies the registry invariants (alive/free consistency and every pool's
-// dense bijection). Intended for tests and debug builds.
 world_validate :: proc(w: ^World) -> bool {
 	ok := true
 	if len(w.generations) != len(w.alive) {
@@ -376,8 +315,6 @@ world_validate :: proc(w: ^World) -> bool {
 	}
 	return ok
 }
-
-// --- Typed component access ---------------------------------------------
 
 world_set :: proc(w: ^World, e: Entity, value: $T) {
 	if !world_is_alive(w, e) {return}

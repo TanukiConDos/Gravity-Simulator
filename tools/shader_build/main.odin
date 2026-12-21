@@ -4,14 +4,6 @@ import shader "engine:graphics/shader"
 import "core:fmt"
 import "core:os"
 
-// Builds the shader jobs declared in `engine/graphics/shader/manifest.odin`.
-//
-// Usage (from the repository root):
-//   odin run tools/shader_build -collection:engine=engine --            # all jobs
-//   odin run tools/shader_build -collection:engine=engine -- tree_build_3
-//
-// `shader/build.sh` and `compilar.bat` forward to this tool so the shell build,
-// the command line and the runtime hot reload share one job table.
 main :: proc() {
 	args := os.args[1:]
 	if len(args) == 0 {

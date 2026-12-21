@@ -4,21 +4,10 @@ import "core:log"
 import "core:os"
 import "core:strings"
 
-// Single source of truth for the GLSL -> SPIR-V build. The engine's hot-reload
-// path and `tools/shader_build` both read this table, so a shader added here is
-// compiled by the command line, by the runtime watcher and by the pipeline
-// definitions without a second edit.
-//
-// Paths are relative to the repository root, which is also the process working
-// directory the engine assumes for every other asset (`config.json`,
-// `engine/graphics/frame_graph.json`, ...).
-
 SHADER_DIR :: "engine/graphics/shader/"
 TARGET_ENV :: "vulkan1.4"
 TARGET_ENV_FLAG :: "--target-env=" + TARGET_ENV
 
-// One compiled shader. `defines` are passed as `-D<value>` and are how the
-// single `tree_build.comp` source becomes six different stages.
 Job :: struct {
 	name:    string,
 	source:  string,
@@ -41,8 +30,6 @@ JOBS := [?]Job {
 	{name = "tree_build_5", source = "tree_build.comp", output = "tree_build_5.spv", defines = []string{"TREE_BUILD_STAGE=5"}},
 }
 
-// Every distinct GLSL source. The runtime watcher registers one watch per entry
-// and recompiles all jobs that share it.
 SOURCES := [?]string {
 	"vertexShader.vert",
 	"fragmentShader.frag",
@@ -60,8 +47,6 @@ find :: proc(name: string) -> (job: Job, ok: bool) {
 	return {}, false
 }
 
-// target_env_flag honors VULKAN_TARGET_ENV (the previous build scripts used it)
-// and falls back to the manifest's default.
 @(private)
 target_env_flag :: proc() -> string {
 	if env, ok := os.lookup_env("VULKAN_TARGET_ENV", context.temp_allocator); ok && len(env) > 0 {
@@ -74,17 +59,10 @@ source_file_path :: proc(source: string) -> string {
 	return strings.concatenate({SHADER_DIR, source}, context.temp_allocator)
 }
 
-source_path :: proc(job: Job) -> string {
-	return source_file_path(job.source)
-}
-
 output_path :: proc(job: Job) -> string {
 	return strings.concatenate({SHADER_DIR, job.output}, context.temp_allocator)
 }
 
-// glslc_available probes the toolchain once. The runtime reloader falls back to
-// watching the compiled `.spv` files when it is missing, so an external build
-// script still works without shaderc installed in the app's PATH.
 glslc_available :: proc() -> bool {
 	state, _, _, err := os.process_exec(
 		os.Process_Desc{command = []string{"glslc", "--version"}},
@@ -93,18 +71,12 @@ glslc_available :: proc() -> bool {
 	return err == nil && state.success
 }
 
-// compile rebuilds one job into its canonical `.spv` path. The compiler writes
-// a temporary file that is renamed only on success, so a pipeline reload never
-// reads a partially written module.
 compile :: proc(job: Job) -> bool {
 	return compile_to(job, output_path(job))
 }
 
-// compile_to writes a job to an arbitrary destination using the same
-// temp-then-rename discipline. `compile_source` uses it to stage every stage of
-// a multi-output source before publishing any of them.
 compile_to :: proc(job: Job, dst: string) -> bool {
-	src := source_path(job)
+	src := source_file_path(job.source)
 	tmp := strings.concatenate({dst, ".tmp"}, context.temp_allocator)
 
 	args := make([dynamic]string, 0, 4 + len(job.defines), context.temp_allocator)
@@ -145,10 +117,6 @@ staged_path :: proc(job: Job) -> string {
 	return strings.concatenate({output_path(job), ".staged"}, context.temp_allocator)
 }
 
-// compile_source rebuilds every job that shares `source`. A source can produce
-// several stages (`tree_build.comp`), so all of them are compiled to staging
-// files first and only published when the whole set succeeded. A syntax error
-// therefore leaves every live `.spv` untouched.
 compile_source :: proc(source: string) -> (compiled, failed: int) {
 	for job in JOBS {
 		if job.source != source {continue}

@@ -3,21 +3,11 @@ package vk
 import "core:log"
 import "vendor:vulkan"
 
-// Push descriptor usage declared by the renderer. Each spec owns one host-visible
-// buffer per frame in flight; (set, binding) must exist in the pipeline's
-// reflected interface and is validated by push_descriptors_validate.
-//
-// The camera uniform is uploaded per draw through vkCmdPushDescriptorSet2
-// (maintenance6, core in Vulkan 1.4), so no descriptor pool or long-lived
-// descriptor sets are needed.
 Push_Binding_Spec :: struct {
 	set:        u32,
 	binding:    u32,
 	descriptor: vulkan.DescriptorType,
 	size:       vulkan.DeviceSize,
-	// External bindings own no buffer; the caller supplies one per frame with
-	// push_descriptors_bind_buffer before flushing. Used by compute pipelines,
-	// whose storage buffers live with the solver.
 	external:   bool,
 }
 
@@ -63,8 +53,6 @@ push_descriptors_init :: proc(
 		})
 
 		binding := &tmp.bindings[len(tmp.bindings) - 1]
-		// Every slot (render frames and compute submissions) needs a write
-		// descriptor, because external bindings are flushed from any slot.
 		for frame in 0 ..< PUSH_DESCRIPTOR_SLOTS {
 			binding.writes[frame] = vulkan.WriteDescriptorSet{
 				sType           = .WRITE_DESCRIPTOR_SET,
@@ -114,9 +102,6 @@ push_descriptors_buffer :: proc(self: ^Push_Descriptors, set, binding, frame: u3
 	return entry.buffers[frame].buffer
 }
 
-// push_descriptors_validate checks the configured bindings against the merged
-// shader interface, copies each binding's stage flags and warns about shader
-// resources that no buffer feeds.
 push_descriptors_validate :: proc(self: ^Push_Descriptors, pipeline: ^Pipeline) -> bool {
 	for &entry in self.bindings {
 		merged, found := pipeline_descriptor(pipeline, entry.set, entry.binding)
@@ -168,8 +153,6 @@ push_descriptors_write :: proc(
 	buffer_write(&entry.buffers[frame], data, size, 0)
 }
 
-// push_descriptors_bind_buffer points an external binding at a caller-owned
-// buffer for this frame. The binding is pushed on the next flush (once).
 push_descriptors_bind_buffer :: proc(
 	self: ^Push_Descriptors,
 	set, binding, frame: u32,
@@ -198,10 +181,7 @@ push_descriptors_flush :: proc(
 ) {
 	assert(frame < PUSH_DESCRIPTOR_SLOTS, "push descriptor frame out of range")
 	for &entry in self.bindings {
-		// An external binding that was not supplied this frame is skipped: the
-		// recording path is responsible for binding everything its dispatch reads.
 		if entry.external && !entry.bound[frame] {continue}
-		// Recomputed every frame so the write never points at a stale address.
 		entry.writes[frame].pBufferInfo = &entry.buffer_infos[frame]
 		info := vulkan.PushDescriptorSetInfo{
 			sType                = .PUSH_DESCRIPTOR_SET_INFO,

@@ -4,21 +4,12 @@ import "core:dynlib"
 import "core:log"
 import "core:sync"
 
-// Headless device creation needs vkGetInstanceProcAddr before any window
-// exists, so it cannot use GLFW's loader wrapper (which requires an initialized
-// window system). The Vulkan loader is opened at runtime — the same model GLFW
-// uses — and kept for the process lifetime: the function tables loaded from it
-// stay in use until the last instance/device is destroyed.
 @(private)
 _g_vulkan_loader: dynlib.Library
 
 @(private)
 _g_vk_get_instance_proc_addr: rawptr
 
-// Guards the lazy load below: two threads creating headless devices can enter
-// `_load_vulkan_loader` concurrently, and both the nil check and the global
-// writes must be serialised. Held across the whole check-and-load so a failed
-// attempt can be retried by the next caller.
 @(private)
 _g_vulkan_loader_mutex: sync.Mutex
 

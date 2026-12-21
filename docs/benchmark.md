@@ -27,7 +27,12 @@ each with discarded warmup ticks, and reports the median ms/tick. Accuracy is
 the mean and max relative acceleration error of a fixed random query subset
 against an exact O(N) sum, measured on one gravity solve from the
 deterministic (seed 42) initial conditions. Stages: `1k` (full grid),
-`10k` and `100k` (reduced grids).
+`10k` and `100k` (reduced grids). The bench mirrors config's time multiplier
+(`sim_dt = FIXED_STEP_SEC * 1000`), which affects tick costs such as collision
+and tree rebuilds. `contacts` and `interactions` warm up with real physics ticks
+so gravity clusters bodies before sampling; `contacts`'s `scale` multiplies the
+per-body query radius (`1` = real collision radius), while `interactions` is
+serial and deterministic.
 
 A separate `gpu` stage (`odin run bench -collection:engine=engine -o:speed -- gpu [elements] [dispatches]
 [samples]`) creates a windowless compute context and runs the compute plumbing
@@ -45,7 +50,10 @@ scheduler on a CPU and a GPU world and reports ms per tick. See
 
 The profiler is compiled out entirely without `-define:PROFILE=true`. Do **not**
 combine the flag with timing runs: it leaves the (inactive) span calls in the
-binary and skews the numbers.
+binary and skews the numbers. Formatted args are truncated at
+`PROFILE_ARG_MAX = 512`; the per-thread buffer size trades fewer flushes (and
+synthetic "Buffer Flush" spans) for more resident memory, and workers lazily
+attach to the active context on their first job.
 
 The spall wire format only carries Begin/End and thread/process names; the Odin
 viewer rejects anything else, so there are no counters or instant events. Extra
@@ -58,7 +66,7 @@ point-in-time facts (`adaptive.theta`, `octree.built`, `graphics.acquired`,
 trace of one config (warmup untraced, then 5 ticks). Spans cover the `PHYSICS`
 systems (named by the scheduler), `tree.ensure`/`octree.build` (with node/leaf
 metrics), `octree.solve` (with `n`, `theta`, worker count and contact count),
-`collision.narrow`, `snapshot.publish`, `physics.adapt`, and one `parallel_for`
+`collision.narrow`, `snapshot.publish`, `physics.adapt`, and one `job_system_parallel_for`
 span per worker with its job size/chunking. Each worker records to its own named
 timeline (`worker.0`...). Open the file at https://gravitymoth.com/spall/ or
 Perfetto.
@@ -75,7 +83,7 @@ per-system spans, `tree.ensure`, `octree.build`/`octree.solve`,
 (`graphics.frame`, `graphics.wait_frame`/`acquire`/`framegraph`/`submit`/`present`,
 one span per frame-graph pass named by pass, and `graphics.draw`/`draw_indexed`,
 `graphics.snapshot_read`, `graphics.instances`, `graphics.push_descriptors`), and
-the worker pool (`parallel_for` per worker). The process is named
+the worker pool (`job_system_parallel_for` per worker). The process is named
 `Gravity-Simulator`. Close the window to flush and exit; the file is truncated
 on each launch.
 
@@ -90,7 +98,7 @@ to nothing when the flag is off. `profile_scope`/`profile_scope_args` open a spa
 closed at the end of the enclosing scope; `profile_scope_args` formats its
 printf-style args only under the flag (the call site just builds a stack `[]any`),
 and `profile_mark` records a zero-duration fact. Start the trace before the
-thread pool so that, at exit, `parallel_destroy` runs first (LIFO defers) and each
+thread pool so that, at exit, `job_system_destroy` runs first (LIFO defers) and each
 thread releases its own buffer (`profile_thread_destroy`) while the context is
 still alive.
 
@@ -137,14 +145,21 @@ stage.
   could remove at most ~5–8% of applications, before the deterministic
   pair-list collect/sort/apply bookkeeping. The cost is dominated by far-field
   accepted-node applications (~62–94 per body), which only a mutual/dual-tree
-  traversal could halve.
-- **Worker scaling uses an adaptive chunk.** `parallel_for` splits work into
+  traversal could halve. `SolveStats` separates `node_accept` (far-field
+  applications onto a node's center of mass) from `body_accept` (near-field leaf
+  applications); the split is identical between `_calc_force` and
+  `_calc_force_collect` because collision descents add visited nodes but never
+  gravity applications. The stats walk never touches velocities, so it is safe on
+  a tree concurrently read by the solver.
+- **Worker scaling uses an adaptive chunk.** `job_system_parallel_for` splits work into
   `chunk = ceil(count / (workers * PARALLEL_CHUNKS_PER_WORKER))`, floored at
   `PARALLEL_MIN_CHUNK`, so small jobs still produce enough chunks to keep every
-  worker busy. At 1k (depth 16, interval=50) going from 1 to 16 workers takes
+  worker busy. All chunks are submitted as one batch under a single lock/broadcast,
+  chunks are capped at `MAX_CHUNKS = 1024`, and descriptors live on the caller's
+  stack (valid because the call blocks until every chunk finishes). At 1k (depth 16, interval=50) going from 1 to 16 workers takes
   2.00 ms/tick to 0.285 ms at `theta=0.5` (7.0x) and 0.50 to 0.093 ms at
   `theta=1.0` (5.3x); scaling is monotonic through 16 workers.
-- **The solver submits one job per chunk.** `parallel_for` schedules each
+- **The solver submits one job per chunk.** `job_system_parallel_for` schedules each
   adaptive chunk as an individual task on the shared job pool, and the scheduler
   runs ready `.ANY` systems on the same pool. Compared with the previous
   driver-tasks-plus-cursor scheme, measured back to back, it is ~10% faster at 1k

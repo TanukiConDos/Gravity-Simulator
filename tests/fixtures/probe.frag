@@ -1,8 +1,5 @@
 #version 460
 
-// Reflection probe: a combined image sampler, a push constant block
-// (vec4 + mat4 = 80 bytes) and a regular fragment input/output.
-
 layout(set = 0, binding = 1) uniform sampler2D uTexture;
 
 layout(push_constant) uniform Push {

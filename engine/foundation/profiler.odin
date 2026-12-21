@@ -4,29 +4,10 @@ import spall "core:prof/spall"
 import "core:fmt"
 import "core:sync"
 
-// spall tracing, compiled in only with `-define:PROFILE=true`. When the gate is
-// off every call below folds away: profile_scope's body is empty and its
-// deferred end is empty, so call sites need no `when`.
-//
-// The spall *viewer* only understands Begin, End, Name_Thread and Name_Process;
-// there are no counter or instant events in the wire format, so extra data is
-// carried as free-form `args` text on a Begin (shown as "user data") and
-// point-in-time facts become zero-duration spans (profile_mark).
-//
-// `profile_scope_args` keeps its formatting inside the `when`, so builds without
-// the flag pay neither the format nor any allocation: the only thing evaluated
-// at the call site is a stack `[]any`.
-//
-// profile_start must be called before any worker thread starts producing spans
-// (it is cheap to call earlier); worker threads lazily pick up the active
-// context on their first job.
 PROFILE_ENABLED :: #config(PROFILE, false)
 
-// Per-thread event buffer. A larger buffer means fewer flushes (and fewer
-// synthetic "Buffer Flush" spans) but more resident memory per thread.
 PROFILE_BUFFER_SIZE :: spall.BUFFER_DEFAULT_SIZE
 
-// Upper bound on the formatted `args` string; longer text is truncated.
 PROFILE_ARG_MAX :: 512
 
 @(private)
@@ -71,8 +52,6 @@ profile_stop :: proc() {
 	}
 }
 
-// Labels the process in the trace viewer. Written once, typically right after
-// profile_start, before threads start producing spans.
 profile_process_name :: proc(name: string) {
 	when PROFILE_ENABLED {
 		if _profile_active && _profile_buffer_ready {
@@ -90,16 +69,12 @@ _profile_thread_buffer_init :: proc() {
 	_profile_named = false
 }
 
-// Worker threads call this per job; the first call gives the thread its own
-// buffer, so parallel work shows up as separate timelines.
 profile_thread_ensure :: proc() {
 	when PROFILE_ENABLED {
 		_profile_thread_buffer_init()
 	}
 }
 
-// Labels the calling thread's timeline in the trace viewer (no-op after the
-// first call per thread, so it is safe to call every job).
 profile_thread_name :: proc(name: string) {
 	when PROFILE_ENABLED {
 		if !_profile_active || !_profile_buffer_ready || _profile_named {return}
@@ -108,8 +83,6 @@ profile_thread_name :: proc(name: string) {
 	}
 }
 
-// Same as profile_thread_name but with a numeric suffix (e.g. "worker.3"). The
-// formatted name is only built the first time, so per-job calls stay cheap.
 profile_thread_name_id :: proc(prefix: string, id: int) {
 	when PROFILE_ENABLED {
 		if !_profile_active || !_profile_buffer_ready || _profile_named {return}
@@ -119,9 +92,6 @@ profile_thread_name_id :: proc(prefix: string, id: int) {
 	}
 }
 
-// Worker buffers are never destroyed by the main thread (thread-local state);
-// each thread flushes and releases its own buffer on exit. The context must
-// still be alive, so threads have to be joined before profile_stop.
 profile_thread_destroy :: proc() {
 	when PROFILE_ENABLED {
 		if !_profile_buffer_ready {return}
@@ -135,8 +105,6 @@ profile_thread_destroy :: proc() {
 	}
 }
 
-// Flushes outstanding events without tearing the buffer down; used by worker
-// threads between jobs so their timeline is written out promptly.
 profile_thread_flush :: proc() {
 	when PROFILE_ENABLED {
 		if _profile_active && _profile_buffer_ready {
@@ -145,7 +113,6 @@ profile_thread_flush :: proc() {
 	}
 }
 
-// Records a span named `name` that ends at the end of the enclosing scope.
 @(deferred_in=_profile_scope_end)
 profile_scope :: #force_inline proc(name: string, args := "") {
 	when PROFILE_ENABLED {
@@ -164,9 +131,6 @@ _profile_scope_end :: #force_inline proc(name: string, args: string) {
 	}
 }
 
-// Records a span whose `args` are formatted with `format`/`args` (printf style)
-// only when tracing is enabled. The `[]any` literal is a stack array, so
-// disabled builds pay for neither the format nor an allocation.
 @(deferred_in=_profile_scope_args_end)
 profile_scope_args :: #force_inline proc(name, format: string, args: []any) {
 	when PROFILE_ENABLED {
@@ -189,8 +153,6 @@ _profile_scope_args_end :: proc(name, format: string, args: []any) {
 	}
 }
 
-// Zero-duration span: a point-in-time fact with formatted args. The nearest
-// thing to an instant marker the spall format supports.
 profile_mark :: #force_inline proc(name, format: string, args: []any) {
 	when PROFILE_ENABLED {
 		if _profile_active && _profile_buffer_ready {

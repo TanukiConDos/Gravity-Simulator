@@ -1,22 +1,8 @@
 #version 460
 
-// Renderer instance pack (M5 of docs/gpu_physics.md).
-//
-// When a GPU gravity backend owns the world, the renderer builds its instance
-// data straight from the solver's buffers instead of reading the CPU snapshot:
-// one invocation per live body reads the position, radius and selection flag
-// and writes the per-frame instance record the main pipeline draws.
-//
-// `live` maps the draw slot to the body's entity index, so the instance order
-// and the pick IDs stay the same as the snapshot path (`view.bodies` order).
-// `mode` picks the body column layout: the octree backend keeps `bodies`
-// pool-indexed (read through `live`), the brute-force backend packs it by slot.
-// The frame that runs this pass waits on the solver's timeline value, so the
-// buffers are complete and stable while it reads them.
-
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-// Must match InstanceData: 32 bytes, packed.
+// Must match InstanceData (32 bytes, packed).
 struct InstanceData {
     vec3 position;
     float radius;
@@ -36,8 +22,7 @@ layout(push_constant) uniform Push {
     uint mode;
 } push;
 
-// The instance buffer keeps positions and radii small so the model matrix stays
-// precise; the mesh is scaled to match. Must match INSTANCE_SCALE.
+// Must match INSTANCE_SCALE in engine/graphics/backend/instancing.odin.
 const float INSTANCE_SCALE = 0.00001;
 
 void main() {

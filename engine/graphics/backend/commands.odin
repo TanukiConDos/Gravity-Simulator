@@ -12,9 +12,6 @@ command_pool_init :: proc(gpu: ^GPU) -> (CommandPool, bool) {
 	return command_pool_init_for(gpu, gpu.graphics_queue_family_index, MAX_FRAMES_IN_FLIGHT)
 }
 
-// command_pool_init_for creates `count` primary buffers for one queue family.
-// The renderer uses the graphics family; the compute context uses its own queue
-// family so the two threads never share a pool.
 @(private)
 command_pool_init_for :: proc(gpu: ^GPU, family_index: u32, count: int) -> (result: CommandPool, ok: bool) {
 	log.debugf("[VULKAN] CommandPool initialization (family=%d, buffers=%d)...", family_index, count)
@@ -61,8 +58,6 @@ command_pool_end_one_shot :: proc(command_pool: ^CommandPool, cmd_buf: vulkan.Co
 	vulkan.FreeCommandBuffers(command_pool.gpu.device, command_pool.pool, 1, &command_buffer)
 }
 
-// A GPU buffer suballocated from the engine's memory blocks. Host-visible
-// buffers stay persistently mapped (HOST_COHERENT memory, no flushing).
 Buffer :: struct {
 	gpu:    ^GPU,
 	buffer: vulkan.Buffer,
@@ -71,30 +66,12 @@ Buffer :: struct {
 	mapped: rawptr,
 }
 
-buffer_init :: proc(gpu: ^GPU, size: vulkan.DeviceSize, usage: vulkan.BufferUsageFlags, kind: MemoryKind) -> (result: Buffer, ok: bool) {
-	return _buffer_init_ex(gpu, size, usage, kind, nil)
-}
-
-// buffer_init_shared creates a buffer several queue families use at once
-// (CONCURRENT). The GPU solver's render view needs it: the compute queue writes
-// the body columns and the graphics queue reads them when it builds instances.
-buffer_init_shared :: proc(
+buffer_init :: proc(
 	gpu: ^GPU,
 	size: vulkan.DeviceSize,
 	usage: vulkan.BufferUsageFlags,
 	kind: MemoryKind,
-	families: []u32,
-) -> (result: Buffer, ok: bool) {
-	return _buffer_init_ex(gpu, size, usage, kind, families)
-}
-
-@(private)
-_buffer_init_ex :: proc(
-	gpu: ^GPU,
-	size: vulkan.DeviceSize,
-	usage: vulkan.BufferUsageFlags,
-	kind: MemoryKind,
-	families: []u32,
+	families: []u32 = nil,
 ) -> (result: Buffer, ok: bool) {
 	tmp := Buffer{gpu = gpu, size = size}
 	buf_info := vulkan.BufferCreateInfo {
@@ -126,8 +103,6 @@ buffer_destroy :: proc(self: ^Buffer) {
 	self.mapped = nil
 }
 
-// No Vulkan call here, so violations are programming errors; both checks are
-// O(1) and never run per element.
 buffer_write :: proc(buffer: ^Buffer, data: rawptr, size, offset: vulkan.DeviceSize) {
 	assert(buffer.mapped != nil, "buffer_write on an unmapped buffer")
 	assert(offset + size <= buffer.size, "buffer_write out of bounds")

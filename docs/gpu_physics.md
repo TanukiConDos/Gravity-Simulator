@@ -41,7 +41,10 @@ A failed `submit` (over capacity, no tree) falls back to the CPU solver in the
 same tick, exactly like a failing hook in M1. A failed `finish` (device loss, or
 the Barnes-Hut contact list exceeding its fixed capacity) is detected before the
 pools are touched, so `physics` uninstalls the hook and re-runs the CPU solver for
-that tick.
+that tick. Only a solver with a `submit` callback activates the atomic
+`gravity_backend_active` flag and direct rendering; a tree-build-only hook leaves
+the snapshot renderer in place. Uninstalling clears both the hook and that flag
+together so the graphics thread never observes a stale "active".
 
 ```mermaid
 sequenceDiagram
@@ -97,9 +100,9 @@ counts). The front owns the barrier/staging sequences; `vk.compute_*` in
 `backend/compute_api.odin` translates the handles and enums into Vulkan calls.
 
 The context is owned by whoever created it: the front creates it on demand for
-the app (`renderer_compute`, closed in `renderer_destroy`), the bench/tests create
-a headless one (`vk.compute_init_headless` + `vk.compute_handle`) and destroy it
-after the solver. `gpu_gravity_init(compute, world, mode, capacity)` borrows it
+the app (`renderer_compute`, closed in `renderer_destroy`), while the bench/tests
+keep the direct headless backend import (`vk.compute_init_headless` +
+`vk.compute_handle`) and destroy it after the solver. `gpu_gravity_init(compute, world, mode, capacity)` borrows it
 and `gpu_gravity_destroy` never touches it.
 
 ## Backends
@@ -140,7 +143,9 @@ CPU brute-force softening (`r² >= 1e-6`).
    (the fold), exactly like `_calc_force_collect`. Overlapping pairs land in an
    atomic contact list; the CPU sorts them into `collision_contacts`, so
    `_collision_resolve` is unchanged. The kernel applies `vel += acc * dt` in
-   place;
+   place and matches `_apply_gravity`'s arithmetic: acceleration
+   `dir * G * mass / r²` with magnitude softening `r² >= 0.001` and a separate
+   `1e-10` clamp for the squared opening-angle test, all in f32;
 4. contacts are bounded by a pre-allocated capacity of
    `max(capacity * 16 + 1024, 1024)` pairs, where `capacity` is the reserved body
    budget. The buffer is fixed for the run (runtime growth would touch the
@@ -152,7 +157,21 @@ CPU brute-force softening (`r² >= 1e-6`).
 
 Buffer capacity is pre-reserved before the simulation threads start; runtime
 growth would touch the (not thread-safe) device allocator and is only safe from
-the main thread.
+the main thread. Capacity is rounded up to a power of two (minimum 1024), and
+pool-indexed uploads cover `max_entity + 1`, so the reserved capacity must cover
+the largest entity index, not just the live body count, or submit/build fails.
+
+The tree solve copies back only the 16-byte contact-count header (count plus
+padding so pairs are 8-byte aligned) in the solve submission; the pairs are read
+back in a second tiny submission only when `count > 0` (copying the fixed list
+every solve would move ~13 MB at 100k bodies). The kernel keeps incrementing the
+count past capacity; overflow and pair readback happen before velocities are
+scattered, so a failed solve cannot double-apply gravity when the CPU fallback
+runs. The GPU node capacity mirrors the CPU arena bound
+`capacity * 8 + 1024`: overflowing it sets `control.overflow` and fails the build
+to the CPU fallback (the CPU builder instead makes an exhausted node a leaf).
+`gpu_tree_dump` is diagnostic only: it allocates temporary readback buffers,
+submits its own work, and must run on the thread that owns the solver.
 
 ## GPU tree build (M4)
 
@@ -216,16 +235,28 @@ The solver publishes a *render view* for the graphics thread:
 - `bodies`, `radii`, `selected` and `live`, all CONCURRENT buffers the compute
   and graphics queues share. `live` maps the draw slot to the entity, so the
   instance order, the draw count and the pick IDs stay the same as the snapshot
-  path (`view.bodies` order). `mode` says whether `bodies` is entity-indexed
-  (octree) or packed by slot (brute force).
+  path (`view.bodies` order). Only `bodies` changes layout by `mode`
+  (entity-indexed for octree, slot-packed for brute force); `radii` and
+  `selected` are always entity-indexed, and the view carries the reserved
+  `capacity` used for descriptor ranges.
 - The solve timeline `value` whose completion makes the buffers safe to read, and
   the `count` of live bodies.
 
 `shader/instance_pack.comp` runs on the graphics queue at the start of the
 frame, before the render pass begins (compute may not be recorded inside one):
 one invocation per instance reads position, radius and selection and writes the
-per-frame instance record. The main pipeline is untouched, and the frame
-submission waits on the solver's timeline before any of it runs.
+per-frame instance record (positions and radii are scaled by `INSTANCE_SCALE =
+1e-5` so the per-instance model matrix stays precise; the mesh is scaled to
+match). The main pipeline is untouched, and the frame submission waits on the
+solver's timeline before any of it runs.
+
+Snapshot publishing is skipped only in release builds while a hooked solver is
+active; debug builds always publish because the one-shot direct-instance
+verification uses the snapshot as its reference. That check runs on the graphics
+thread, samples up to 64 instances, verifies finite/in-scale positions and a sane
+radius, and compares selection only when both counts match. Exact positions are
+not compared: the render view is uploaded before `integrate` and leads the
+snapshot by one step.
 
 A single set of buffers cannot be made safe with a "latest value" check: a solve
 can resolve its view to solve `T` and then submit solve `T+1` before the frame

@@ -3,8 +3,10 @@
 `engine/graphics` is split into three packages: `front` (package `graphic`) owns
 camera, input and the frame loop; `backend` (package `vk`) owns everything that
 talks to Vulkan and imports no engine state; `shared` (package `gfx`) is the
-plain-data seam. `engine/app` orchestrates the modules: it owns the CPU frame
-source (snapshot columns, seed, pick handoff) and installs the GPU stream producer.
+plain-data seam. The top-level `app/` package (outside the engine) orchestrates
+the modules: it owns the CPU frame source (snapshot columns, seed, pick handoff)
+and installs the GPU stream producer. The front owns the window and backend
+lifecycle, so `app/` never imports the backend.
 `engine/physics/gpu` (package `physics_gpu`) supplies the optional GPU gravity
 solver and its stream. The front imports no physics; no physics package imports
 the front.
@@ -19,15 +21,14 @@ engine/graphics/
 ├── shader/                      # unchanged paths (Vulkan assets)
 └── frame_graph.json             # unchanged path
 
-engine/app/frame_source.odin     # runtime frame source: CPU columns + pick handoff
+app/frame_source.odin            # runtime frame source: CPU columns + pick handoff
 engine/physics/gpu/             # package physics_gpu: GPU gravity solver, tree, stream
 ```
 
 ```mermaid
 flowchart LR
-    app["engine/app (runtime)"] --> physics["engine/physics"]
+    app["app/ (root runtime)"] --> physics["engine/physics"]
     app --> front["engine/graphics/front<br/>package graphic"]
-    app --> backend["engine/graphics/backend<br/>package vk"]
     main --> pgpu["engine/physics/gpu<br/>package physics_gpu"]
     physics --> pgpu
     pgpu -->|"compute proxy"| front
@@ -41,16 +42,19 @@ flowchart LR
 
 Dependency rules, enforced by `scripts/check_layering.sh`:
 
-- `engine/app` orchestrates: it imports the physics and graphics packages and owns
+- `app/` orchestrates: it imports the physics and graphics front packages and owns
   the frame source; the logical chain is `app -> physics -> front -> backend`.
   `main` only calls `app.run` with its scene setup.
+- Only `engine/graphics/front` imports the backend or `vendor:vulkan` inside
+  `app/` and `engine/`; `app/` uses the front's `Window` and `Renderer` handles.
+  `bench/` and `tests/` keep the direct headless compute import.
 - The front never imports `vendor:vulkan` and never imports a physics package.
 - No physics package imports the backend or `vendor:vulkan`: the GPU solver
   records its work through the front's compute proxy and speaks only `gfx`
   handles.
 - The backend imports no engine state (`ecs`, `physics`, or the front).
 - The front holds only opaque handles (`Frame_Source_Handle`, `gfx.Stream_Handle`,
-  `gfx.Compute`); `engine/app` and `physics_gpu` implement the first two, the front
+  `gfx.Compute`); `app/` and `physics_gpu` implement the first two, the front
   owns the compute context.
 
 ## Configuration and reflection
@@ -143,8 +147,8 @@ translation stay in `backend/compute_api.odin`. That keeps the front
 `vendor:vulkan`-free and the physics module unaware of both the backend and
 Vulkan.
 
-`engine/app` owns the CPU columns (`engine/app/frame_source.odin`); the front
-calls `instances` once per frame and `pick` when a readback resolves. `gpu_active`
+`app/` owns the CPU columns (`app/frame_source.odin`); the front calls
+`instances` once per frame and `pick` when a readback resolves. `gpu_active`
 is the producer liveness signal (the runtime clears it when the physics gravity
 hook is uninstalled), so the front can release the stream and fall back to the CPU
 columns without importing physics.
@@ -197,26 +201,28 @@ stream_ops() -> gfx.Stream_Ops
 gpu_tree_dump / Tree_Leaf / RENDER_VIEW_SETS
 ```
 
-`engine/app` implements the frame source (`Frame_Source` in
-`engine/app/frame_source.odin`): it claims the snapshot, seeds the static columns
-and stores the pick in `physics.Selection_State`.
+`app/` implements the frame source (`Frame_Source` in `app/frame_source.odin`):
+it claims the snapshot, seeds the static columns and stores the pick in
+`physics.Selection_State`.
 
-The front's public surface: `Renderer`, `renderer_init(backend: ^vk.Backend,
-window: ^vk.Window, world: ^ecs.World)`, `renderer_destroy`,
-`renderer_draw_frame`, `renderer_set_frame_source`,
-`renderer_seed_instances`, `renderer_set_stream_producer`,
-`graphic_register_systems`; the `Camera`, `Pick_Request` (a *front* world resource
-with `requested`, `prev_down`, `u`, `v`), `Window_Ref{input: ^gfx.Input_State}`
-and `Renderer_Ref` resources. The front never imports a physics package and holds
-only opaque handles.
+The front's public surface: `Window`, `Window_Spec`, `window_init`,
+`window_destroy`, `window_should_close`, `window_wait_events_timeout`,
+`window_pump`, `window_input`, `Renderer`, `renderer_init(window: ^Window,
+world: ^ecs.World)`, `renderer_destroy`, `renderer_draw_frame`,
+`renderer_set_frame_source`, `renderer_seed_instances`,
+`renderer_set_stream_producer`, `graphic_register_systems`; the `Camera`,
+`Pick_Request` (a *front* world resource with `requested`, `prev_down`, `u`, `v`),
+`Window_Ref{input: ^gfx.Input_State}` and `Renderer_Ref` resources. The front
+never imports a physics package, never exposes a backend type, and holds only
+opaque handles. `renderer_init` creates and owns the backend for its window, so
+the window and renderer are the only graphics handles the application manages.
 
-`engine/app` orchestrates the packages in this order (the window/backend are the
-app shell; the frame source and the producer registration are the runtime's job):
+`app/` orchestrates the packages in this order (the front owns the window and
+backend; the frame source and the producer registration are the runtime's job):
 
 ```odin
-window, ok := vk.window_init(1280, 720)
-backend, ok := vk.backend_init(window)
-renderer, ok := graphic.renderer_init(backend, window, world)
+window, ok := graphic.window_init(graphic.Window_Spec{title = title, width = 1280, height = 720})
+renderer, ok := graphic.renderer_init(window, world)
 
 frame_source: Frame_Source
 frame_source_init(&frame_source, renderer, world)
@@ -228,9 +234,10 @@ compute := graphic.renderer_compute(renderer)
 solver, ok := physics_gpu.gpu_gravity_init(compute, world, config.algorithm, capacity)
 graphic.renderer_set_stream_producer(renderer, physics_gpu.stream_handle(solver), physics_gpu.stream_ops())
 physics.physics_set_gravity_solver(world, physics_gpu.gpu_gravity_backend(solver))
+// loop: graphic.window_should_close / window_wait_events_timeout / window_pump
 // shutdown: clear the stream (nil handle), destroy the solver, destroy the frame
-// source, then the renderer (which closes the compute context), the backend and
-// the window.
+// source, then the renderer (which closes the compute context and destroys the
+// backend), and finally the window.
 ```
 
 ## Comments
@@ -263,8 +270,8 @@ buffer := buffer_init(gpu, size, usage, kind) or_return   // (T, bool)
   ```
 
 - Public handles allocate and own their object until they return:
-  `window_init(w, h) -> (^Window, bool)`, `backend_init(...) -> (^Backend, bool)`
-  and `renderer_init(...) -> (^Renderer, bool)`. On failure they free it and
+  `window_init(spec) -> (^Window, bool)` and
+  `renderer_init(window, world) -> (^Renderer, bool)`. On failure they free it and
   return `nil`.
 - `*_destroy(handle)` is idempotent and tolerates a partially initialized value;
   the owner registers `defer x_destroy(x)` after a successful init.
@@ -272,18 +279,19 @@ buffer := buffer_init(gpu, size, usage, kind) or_return   // (T, bool)
   recreation (`swapchain_recreate`) and per-frame use (`model_bind`,
   `push_descriptors_write`, ...).
 
-There are three long-lived handles: `vk.Backend`, `graphic.Renderer` and
-(optionally) `physics_gpu.Gpu_Gravity`, plus the runtime's stack-local
-`Frame_Source`. `engine/app` owns all of them, creates the window and backend
-first, then the front
-renderer, the frame source and the solver, and destroys them in reverse: clear the
-GPU stream (which releases the held set), destroy the solver, destroy the frame
-source (which clears the front's source and frees its columns), destroy the front
-`Renderer` (which closes the compute context it attached on demand), the backend,
-and finally the window. The renderer holds a backend pointer and three *opaque*
-handles (frame source, stream producer, compute context); it never holds a
-swapchain, fence or physics type. The backend holds no world, pool or snapshot;
-`engine/app` owns the frame source and physics owns the simulation state.
+There are three long-lived handles owned by the application: `graphic.Window`,
+`graphic.Renderer` and (optionally) `physics_gpu.Gpu_Gravity`, plus the runtime's
+stack-local `Frame_Source`. The backend is created and owned internally by the
+renderer. `app/` creates the front window first, then the renderer (which creates
+the backend), the frame source and the solver, and destroys them in reverse: clear
+the GPU stream (which releases the held set), destroy the solver, destroy the
+frame source (which clears the front's source and frees its columns), destroy the
+front `Renderer` (which closes the compute context it attached on demand and
+destroys the backend), and finally the front `Window`. The renderer holds a
+window pointer, a backend pointer and three *opaque* handles (frame source,
+stream producer, compute context); it never holds a swapchain, fence or physics
+type. The backend holds no world, pool or snapshot; `app/` owns the frame source
+and physics owns the simulation state.
 
 ## Error handling
 
@@ -311,13 +319,13 @@ Each package exposes only its handles and their lifecycle/draw procedures:
   (`backend_set_stream_producer`, `backend_pump_stream`, `backend_clear_stream`);
   the compute context API (`compute_attach/detach`, the neutral `compute_*`
   primitives) and the headless variants.
-- Front: `Renderer` + `renderer_init/destroy/draw_frame`,
-  `renderer_set_frame_source`, `renderer_seed_instances`,
-  `renderer_set_stream_producer`, `renderer_compute`, the `compute_*` proxy and
-  `graphic_register_systems`.
+- Front: `Window` + `window_init/destroy/should_close/wait_events_timeout/pump/input`;
+  `Renderer` + `renderer_init/destroy/draw_frame`, `renderer_set_frame_source`,
+  `renderer_seed_instances`, `renderer_set_stream_producer`, `renderer_compute`,
+  the `compute_*` proxy and `graphic_register_systems`.
 - Physics: `physics_gpu.Gpu_Gravity`, `stream_handle`/`stream_ops` and the solver
-  functions. The frame source is `engine/app`'s `Frame_Source`
-  (`engine/app/frame_source.odin`).
+  functions. The frame source is `app/`'s `Frame_Source`
+  (`app/frame_source.odin`).
 - Everything else is marked `@(private)`. Odin's `@(private)` is package-scoped:
   visible across the package's files, hidden from importers.
 
@@ -327,10 +335,10 @@ Each package exposes only its handles and their lifecycle/draw procedures:
 mutates the `Camera` resource) and `graphic.render`. The latter looks the
 renderer up through a `Renderer_Ref` world resource and calls
 `renderer_draw_frame`; the system returns its result, so a fatal Vulkan error
-aborts the phase and the graphics thread shuts down. `engine/app` owns the
-renderer and calls `renderer_destroy`, which clears the ref. The front keeps a world
+aborts the phase and the graphics thread shuts down. `app/` owns the renderer and
+calls `renderer_destroy`, which clears the ref. The front keeps a world
 back-reference only for its own resources (`Camera`, the input snapshot and
-`Pick_Request`); the snapshot claim and the pick handoff live in `engine/app`'s
+`Pick_Request`); the snapshot claim and the pick handoff live in `app/`'s
 `Frame_Source`.
 
 ## Front frame flow
@@ -398,6 +406,16 @@ flowchart TD
 - Pick resolution returns `Frame_Result` instead of writing physics.
 - Camera aspect is no longer recomputed on swapchain recreation; the input system
   keeps it in sync from the framebuffer snapshot.
+- The main pass draws exactly the number of instances updated this frame; drawing
+  more would reuse stale instance-buffer slots. In direct mode, pool-indexed
+  columns (`bodies`, `radii`, `selected`) are bound over the whole entity budget
+  while the live list is bound to the live count, because octree bodies are
+  pool-indexed. The optional stream `verify` hook runs once after the slot's frame
+  fence (the previous user of the slot completed) and before the slot is
+  re-recorded; the backend supplies the mapped buffer and the stream owner
+  supplies the reference.
+- The front's `graphic.input` → `graphic.render` ECS dependency is explicit, so
+  rendering sees the camera updated this frame regardless of registration order.
 
 ## Frame graph
 
@@ -405,6 +423,15 @@ flowchart TD
 backend binds each pass name to a recording proc (`_backend_record_pass`).
 `backend/frame_graph.odin` culls disabled/unused passes, topologically sorts the
 rest and emits the layout barriers from each resource's usage.
+
+- Resources are sorted by name at load, so execution and barrier order are
+  deterministic regardless of map iteration order.
+- Validation requires exactly one writer per resource and every dependency edge
+  to exist.
+- Transient extent checks compare against the target owned by the current frame,
+  not shared resolved state, so a resize cannot leave another in-flight frame with
+  stale extents.
+- `image_barrier` is the single authority for image layout transitions.
 
 ```mermaid
 flowchart LR
@@ -423,7 +450,9 @@ The pick ID is the main pass's second color output (MRT, 1-based; zero means
 pixel into a per-frame readback buffer; the backend resolves it into
 `Frame_Result`, the front calls the frame source's `pick` callback, and the
 runtime's `Frame_Source` hands the index to the physics thread through the atomic
-`Selection_State`.
+`Selection_State`. Readback resolution is non-blocking: it only resolves slots
+whose frame fence has already signalled, so a click is normally applied a frame
+later without stalling.
 
 ```mermaid
 sequenceDiagram
@@ -461,16 +490,44 @@ left-click edge into its `Pick_Request` resource, and the backend's
 `_backend_recreate_if_possible`/`_choose_swap_extent` take the cached
 framebuffer size from the snapshot instead of asking GLFW. Input latency is
 bounded by the event-wait timeout, the same effective polling rate as a direct
-query.
+query; the blocking wait is used because a tight `glfwPollEvents` loop spins the
+compositor/decoration event machinery at full speed.
+
+- Snapshot fields are individually atomic; a cross-field tear can only mix two
+  adjacent pumps. `fb_valid` is published last so seeing `true` guarantees a
+  complete framebuffer size, and the resize signal is re-set after publishing a
+  new size so swapchain recreation never reads a stale size.
+- The window stays resizable: on Wayland GLFW advertises min == max for a
+  non-resizable window, and tiling compositors then float it and refuse resizes.
 
 ## Vulkan usage
 
 - API 1.4 core, no extension fallbacks: dynamic rendering, synchronization2,
   push descriptors (`vkCmdPushDescriptorSet2`), `vkCmdBindIndexBuffer2`,
-  negative viewport height, one semaphore per image, one fence per frame in
-  flight, FIFO present mode (vsync).
-- The engine never enables validation layers itself (see Validation in
-  `AGENTS.md`).
+  negative viewport height, one fence per frame in flight, FIFO present mode
+  (vsync).
+- Depth targets are per frame in flight so overlapping frames never write one
+  depth image concurrently. Acquire semaphores are per frame, while render-finished
+  semaphores and `images_in_flight` bookkeeping are per swapchain image to avoid
+  binary semaphore reuse hazards; `images_in_flight` only aliases frame fences and
+  is not destroyed separately. FIFO is required by the spec and avoids the
+  mailbox/immediate path uncapping the graphics thread.
+- Host-visible buffers are persistently mapped from `HOST_COHERENT` memory, so
+  host writes need no explicit flush. Backend memory is a first-fit block
+  suballocator per memory kind; host-visible allocations prefer `HOST_CACHED`
+  because readbacks from uncached mapped memory become PCIe accesses that dominate
+  transfer. Images use dedicated allocations matching their memory requirement;
+  memory-type selection prefers a type matching `preferred` when one also
+  satisfies `required`.
+- Debug builds route validation/best-practice output through a debug-utils
+  messenger into the engine logger (messenger creation failure is non-fatal); the
+  engine never enables layers itself (see Validation in `AGENTS.md`).
+- The runtime-opened Vulkan loader is kept for process lifetime because its
+  function tables stay in use until the last instance/device is destroyed. Its
+  lazy loading is mutex-guarded across concurrent headless device creation; a
+  failed attempt can be retried.
+- `engine/graphics/spirv` imports `vendor:vulkan` only for enums and makes no
+  Vulkan calls.
 
 ## Compute
 
@@ -500,6 +557,24 @@ is safe to record again once its previous timeline value completed.
   GPU-produced buffers (M5's instance pack, recorded before the graph's passes),
   the wait lives in the frame submission, not inside the graph: the graph stays a
   render-pass scheduler.
+- Queue selection prefers a dedicated compute family, else a second queue from
+  the graphics family, else aliases the graphics queue. `compute_attach` refuses
+  to alias because graphics and compute would share one queue across two threads;
+  when a single-queue family is aliased, host-side submissions from the two
+  threads must not overlap. Compute submission is serialised by a `submit_mutex`
+  (`compute_begin` through `compute_submit`) because the physics scheduler may run
+  a solver's `finish` on a job worker (`.ANY`), so slot reservation and timeline
+  advance must be atomic. Submission is not pinned to one thread; one context per
+  independent producer remains the model.
+- `gfx.Pipeline` is context-local: only the context that created it may record it.
+  `Sharing.RENDER` makes a buffer CONCURRENT across the graphics and compute
+  families when they differ and the context borrows the renderer's device.
+  Host-visible `gfx.Buffer`s stay persistently mapped for their lifetime (`mapped`
+  is producer-facing).
+- Compute submission ring slots are independent of render frames in flight, but
+  push-descriptor state is sized for the larger of the two; every slot needs write
+  descriptors because external bindings can flush from any slot. Unused descriptor
+  set indices between used ones get empty set layouts so set indices stay stable.
 - `engine/physics/gpu/gpu_physics.odin` is the first consumer: the `Gpu_Gravity`
   backend packs body SSBOs, dispatches `physics_brute.comp` (all-pairs) or
   `physics_tree.comp` (Barnes-Hut over the tree `tree_build.comp` builds on the
@@ -525,17 +600,21 @@ Vulkan Configurator (`vkconfig`) or `VK_INSTANCE_LAYERS` plus
 
 Layering is checked by `scripts/check_layering.sh`, which fails if the front or
 shared package mentions `vendor:vulkan`, if the front imports a physics package,
-if the backend imports `ecs`/`physics` or mentions `graphics/front`, or if any
-physics package imports the backend or `vendor:vulkan`:
+if the backend imports `ecs`/`physics` or mentions `graphics/front`, if any
+physics package imports the backend or `vendor:vulkan`, or if anything outside
+`engine/graphics/front` in `app/` and `engine/` imports the backend:
 
 ```
 rg -n "vendor:vulkan" engine/graphics/front engine/graphics/shared
 rg -n '^import .*"engine:physics' engine/graphics/front
+rg -n '^import .*"engine:graphics/backend' -g '!engine/graphics/front/**' -g '!bench/**' -g '!tests/**' .
+rg -n '^import .*"vendor:vulkan' app main.odin
 rg -n '^import .*"engine:graphics/backend' engine/physics engine/physics/gpu
 rg -n "vendor:vulkan" engine/physics engine/physics/gpu
 rg -n '^import .*"engine:(ecs|physics)' engine/graphics/backend
 rg -n "engine:graphics/front" engine/graphics/backend
 rg -n "package graphic" engine/graphics/backend
+rg -n '^import .*"(engine:app|app|\.\./app)' engine
 ```
 
 Bench and tests import `engine/graphics/backend` as `vk` to open the headless

@@ -5,14 +5,6 @@ import ecs "engine:ecs"
 import physics "engine:physics"
 import "core:log"
 
-// Example hot-reloadable gameplay layer. Save this file while the app runs
-// (with `"hot_game": true` in config.json) and the host rebuilds it with
-// `odin build -build-mode:shared` and swaps the library at a tick boundary.
-//
-// The package is compiled only into `build/game_<n>.so`; the host never imports
-// it statically. State that must survive a reload goes in `ctx.state` or in ECS
-// components that already exist.
-
 @(private)
 State :: struct {
 	elapsed: f32,
@@ -49,10 +41,6 @@ game_tick :: proc(ctx: ^api.Game_Context, dt: f32) {
 	state := state_of(ctx)
 	state.elapsed += dt
 
-	// Periodically drop a small body into the system. `dt` is simulation seconds,
-	// so this is about once per real second at the default 1000x time scale.
-	// This is deliberately visible: edit the interval/velocity and save to see
-	// the reload take effect.
 	if state.elapsed < 1000.0 {return}
 	state.elapsed = 0
 	if physics.body_count(ctx.world) + 1 >= ctx.world.capacity {

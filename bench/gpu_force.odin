@@ -1,13 +1,3 @@
-// GPU brute-force gravity stage (M1/M3 of docs/gpu_physics.md).
-//
-// Solves the same deterministic bodies with the serial CPU brute-force loop and
-// the GPU backend, compares the velocity updates and reports ms per solve. The
-// GPU number includes everything a backend swap costs per tick: packing, upload,
-// dispatch, readback and the scatter into the Velocity pool; the CPU number
-// includes its inline `vel += acc * dt`.
-//
-// Usage:
-//   odin run bench -o:speed -- gpu-force [n] [ticks] [samples]
 package main
 
 import ecs "engine:ecs"
@@ -21,9 +11,6 @@ import "core:os"
 import "core:slice"
 import "core:time"
 
-// A world with the bench's deterministic bodies and the requested gravity
-// backend. `physics_init` needs any config; the brute-force path ignores the
-// octree knobs.
 _gpu_force_world :: proc(n: int, solver: physics.Gravity_Solver) -> ^ecs.World {
 	w := ecs.world_create()
 	ecs.world_reserve(w, n)
@@ -34,20 +21,14 @@ _gpu_force_world :: proc(n: int, solver: physics.Gravity_Solver) -> ^ecs.World {
 	return w
 }
 
-// One solve the way a tick runs it: begin, gravity, finish. `finish` is a no-op
-// for the CPU solver (it integrates velocities inline) and the wait/readback for
-// a hooked backend.
 _gpu_force_step :: proc(w: ^ecs.World, dt: f32) {
 	physics.physics_system_begin(w, dt)
 	physics.physics_system_gravity(w, dt)
 	physics.physics_finish_gravity(w)
 }
 
-// Median milliseconds of one solve. begin is included because the app pays it
-// every tick; it is O(N) next to the O(N^2) solve.
 _gpu_force_measure :: proc(w: ^ecs.World, ticks: int) -> f64 {
 	dt := f32(SIM_DT)
-	// One discarded solve lets buffers and caches settle.
 	_gpu_force_step(w, dt)
 
 	start := time.tick_now()
@@ -55,9 +36,6 @@ _gpu_force_measure :: proc(w: ^ecs.World, ticks: int) -> f64 {
 	return time.duration_milliseconds(time.tick_diff(start, time.tick_now())) / f64(ticks)
 }
 
-// Both worlds are spawned from seed 42, so body i is the same body in each and
-// the solves leave their result (the gravity update) in `Velocity`, index by
-// index.
 _gpu_force_compare :: proc(approx_world, exact_world: ^ecs.World) -> CompareResult {
 	approx_view := physics.body_view(approx_world)
 	exact_view := physics.body_view(exact_world)
@@ -75,20 +53,11 @@ _gpu_force_compare :: proc(approx_world, exact_world: ^ecs.World) -> CompareResu
 	return compare_accel(approx, exact)
 }
 
-// Zeroes the velocities so the next solve's output is exactly `acc * dt` and the
-// accuracy metric is not diluted by the spawn velocities.
 _gpu_zero_velocities :: proc(w: ^ecs.World) {
 	view := physics.body_view(w)
 	for entity in view.bodies {view.velocity[entity] = 0}
 }
 
-// Spins the solver's own pipeline on a throwaway world for ~0.4 s so the timed
-// runs sample boost clocks. Without it a short solve loop catches the idle SM
-// clock (≈210 MHz vs ≈2.7 GHz on the dev machine) and reports numbers that are
-// several times too slow and far noisier; the app never sees that state because
-// the renderer keeps the device busy. The GPU samples in each stage run before
-// the (much longer) CPU samples, each preceded by its own warm-up, because the
-// CPU measurement is long enough for the device to clock back down.
 _gpu_warm_clocks :: proc(solver: ^physics_gpu.Gpu_Gravity, mode: foundation.Algorithm, n: int) {
 	w := ecs.world_create()
 	defer ecs.world_destroy(w)
@@ -117,8 +86,6 @@ _gpu_warm_clocks :: proc(solver: ^physics_gpu.Gpu_Gravity, mode: foundation.Algo
 }
 
 gpu_force_run :: proc(args: []string) {
-	// The engine reports Vulkan failures through the logger; the bench itself
-	// only prints via fmt.
 	context.logger = log.create_console_logger(.Info)
 
 	n := 4096
@@ -132,7 +99,6 @@ gpu_force_run :: proc(args: []string) {
 		return
 	}
 
-	// The bench owns the headless compute context; the solver borrows it.
 	compute, compute_ok := vk.compute_init_headless()
 	if !compute_ok {
 		fmt.eprintfln("gpu-force: cannot create a headless compute context")
@@ -153,8 +119,6 @@ gpu_force_run :: proc(args: []string) {
 	gpu_world := _gpu_force_world(n, physics_gpu.gpu_gravity_backend(solver))
 	defer ecs.world_destroy(gpu_world)
 
-	// Accuracy: one solve from rest on each backend, so the compared velocities
-	// are exactly the gravity update.
 	_gpu_zero_velocities(cpu_world)
 	_gpu_zero_velocities(gpu_world)
 	_gpu_force_step(cpu_world, f32(SIM_DT))
@@ -165,8 +129,6 @@ gpu_force_run :: proc(args: []string) {
 	defer delete(cpu_times)
 	gpu_times := make([dynamic]f64, 0, samples)
 	defer delete(gpu_times)
-	// GPU samples first, each preceded by a clock warm-up; the CPU solve is
-	// long enough at these sizes to let the device clock back down.
 	for _ in 0 ..< samples {
 		_gpu_warm_clocks(solver, .BRUTE_FORCE, n)
 		append(&gpu_times, _gpu_force_measure(gpu_world, ticks))

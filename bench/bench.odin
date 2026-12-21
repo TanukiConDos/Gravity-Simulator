@@ -1,21 +1,3 @@
-// Octree parameter sweep.
-//
-// Times the PHYSICS phase across a grid of (max_depth, theta,
-// tree_rebuild_interval, worker_threads) and, for each depth/theta pair,
-// reports the gravity accuracy against an exact O(N) reference.
-//
-// Usage:
-//   odin run bench -o:speed -disable-assert -microarch:native -- [1k|10k|100k|all]
-//   odin run bench -define:PROFILE=true ... -- profile [n] [depth] [theta] [interval] [workers]
-//   odin run bench -o:speed ... -- contacts [n] [depth] [theta] [warmup] [scale]
-//   odin run bench -o:speed ... -- interactions [n] [depth] [theta] [warmup] [workers]
-//   odin run bench -o:speed ... -- gpu [elements] [dispatches] [samples]
-//   odin run bench -o:speed ... -- gpu-force [n] [ticks] [samples]
-//   odin run bench -o:speed ... -- gpu-tree [n] [depth] [theta] [ticks] [samples]
-//   odin run bench -o:speed ... -- gpu-tick [n] [depth] [theta] [ticks] [samples]
-//
-// Results are written to bench/results/sweep_<stage>.csv; `profile` writes a
-// spall trace to bench/results/trace_*.spall (open it in the spall viewer).
 package main
 
 import ecs "engine:ecs"
@@ -31,7 +13,6 @@ import "core:time"
 
 RESULTS_DIR :: "bench/results"
 
-// Mirrors config.json: sim_dt = FIXED_STEP_SEC * time_multiplier.
 SIM_TIME_MULT :: 1000.0
 SIM_DT :: (1.0 / 60.0) * SIM_TIME_MULT
 MIN_HALF_SIZE :: 1e-4
@@ -90,8 +71,8 @@ _last_workers := -1
 
 ensure_workers :: proc(workers: int) {
 	if workers == _last_workers {return}
-	foundation.parallel_destroy()
-	foundation.parallel_init(workers)
+	foundation.job_system_destroy(&foundation.default_job_system)
+	foundation.job_system_init(&foundation.default_job_system, workers)
 	_last_workers = workers
 }
 
@@ -131,14 +112,12 @@ make_world :: proc(p: Params) -> (^ecs.World, ^ecs.Scheduler) {
 	}
 	physics.physics_init(w, config)
 	ecs.world_freeze(w)
-	s := ecs.scheduler_create(foundation.default_job_system())
+	s := ecs.scheduler_create(&foundation.default_job_system)
 	physics.physics_register_systems(s)
 	_ = ecs.scheduler_finalize(s)
 	return w, s
 }
 
-// Runs `repeats` independent worlds, each with `warmup` discarded ticks
-// followed by `ticks` timed ticks, and reports the median per-tick time.
 measure :: proc(p: Params, warmup, ticks, repeats: int) -> RunStats {
 	times := make([dynamic]f64, 0, repeats)
 	defer delete(times)
@@ -175,7 +154,6 @@ measure :: proc(p: Params, warmup, ticks, repeats: int) -> RunStats {
 	return stats
 }
 
-// A fixed random subset of entity indices used for the accuracy comparison.
 make_query :: proc(bodies: []u32, k: int) -> []u32 {
 	count := min(k, len(bodies))
 	query := make([]u32, count)
@@ -225,7 +203,7 @@ exact_accel :: proc(view: physics.Bodies, query: []u32, out: []physics.Vec3) {
 		query = query,
 		out   = out,
 	}
-	foundation.parallel_for(_exact_worker, &data, len(query))
+	foundation.job_system_parallel_for(&foundation.default_job_system, _exact_worker, &data, len(query))
 }
 
 _OctreeQueryData :: struct {
@@ -239,8 +217,6 @@ _octree_query_worker :: proc(i: int, data: rawptr) {
 	physics.octtree_calc_force(d.tree, d.query[i], 1.0)
 }
 
-// Per-body acceleration from one octree solve, measured as the velocity delta
-// with dt = 1. The query bodies' velocities are zeroed first.
 octree_accel :: proc(
 	view: physics.Bodies,
 	query: []u32,
@@ -248,7 +224,7 @@ octree_accel :: proc(
 	max_depth: int,
 	out: []physics.Vec3,
 ) {
-	tree := physics.octtree_create_ex(view, theta, max_depth, MIN_HALF_SIZE)
+	tree := physics.octtree_create(view, theta, max_depth, MIN_HALF_SIZE)
 	defer physics.octtree_destroy(tree)
 	for q in query {
 		view.velocity[q] = physics.Velocity{0, 0, 0}
@@ -257,7 +233,7 @@ octree_accel :: proc(
 		tree  = tree,
 		query = query,
 	}
-	foundation.parallel_for(_octree_query_worker, &data, len(query))
+	foundation.job_system_parallel_for(&foundation.default_job_system, _octree_query_worker, &data, len(query))
 	for q, i in query {
 		out[i] = physics.Vec3(view.velocity[q])
 	}
@@ -316,7 +292,6 @@ run_stage :: proc(st: Stage) {
 		st.query,
 	)
 
-	// Exact reference on the deterministic initial conditions.
 	ensure_workers(REF_WORKERS)
 	ref_w, ref_s := make_world(
 		{ n = st.n, max_depth = 48, theta = 0.5, interval = 0, workers = REF_WORKERS },
@@ -414,8 +389,6 @@ _arg_f32 :: proc(s: string, fallback: f32) -> f32 {
 	return v
 }
 
-// Traces one config: warm up untraced, then record a handful of ticks. Build
-// with `-define:PROFILE=true`; otherwise the trace is a no-op.
 profile_run :: proc(args: []string) {
 	when !foundation.PROFILE_ENABLED {
 		fmt.eprintln("the profile stage requires building with -define:PROFILE=true")
@@ -466,13 +439,6 @@ profile_run :: proc(args: []string) {
 	fmt.printfln("wrote %s", path)
 }
 
-// Measures the collision broad phase in isolation: how many candidate bodies
-// the per-body tree query returns versus how many actually overlap, and how
-// long the queries take. Useful to judge whether the broad phase is worth it.
-// `warmup` physics ticks are run first so the bodies can evolve (gravity
-// clusters them), which is what the app actually sees over time. `scale`
-// multiplies the per-body query radius, to probe how cost grows with the
-// number of tree cells the sphere touches (1 = the real collision radius).
 contacts_run :: proc(args: []string) {
 	n := 100000
 	depth := 16
@@ -495,7 +461,7 @@ contacts_run :: proc(args: []string) {
 	tree := physics.physics_state(w).tree
 	owned := false
 	if tree == nil {
-		tree = physics.octtree_create_ex(view, theta, depth, MIN_HALF_SIZE)
+		tree = physics.octtree_create(view, theta, depth, MIN_HALF_SIZE)
 		owned = true
 	}
 	defer if owned {physics.octtree_destroy(tree)}
@@ -547,12 +513,6 @@ contacts_run :: proc(args: []string) {
 	)
 }
 
-// Sizes the gravity traversal's interaction mix: how many force applications
-// land on accepted far-field nodes versus near-field leaf bodies. The
-// near-field share is the hard upper bound on what Newton's third law can
-// share symmetrically (each close pair is currently evaluated from both
-// sides). Serial and deterministic; warmup ticks let gravity cluster the
-// bodies first, as the app actually sees them.
 interactions_run :: proc(args: []string) {
 	n := 100000
 	depth := 16
@@ -578,7 +538,7 @@ interactions_run :: proc(args: []string) {
 	tree := physics.physics_state(w).tree
 	owned := false
 	if tree == nil {
-		tree = physics.octtree_create_ex(view, theta, depth, MIN_HALF_SIZE)
+		tree = physics.octtree_create(view, theta, depth, MIN_HALF_SIZE)
 		owned = true
 	}
 	defer if owned {physics.octtree_destroy(tree)}
@@ -711,5 +671,5 @@ main :: proc() {
 		}
 	}
 
-	foundation.parallel_destroy()
+	foundation.job_system_destroy(&foundation.default_job_system)
 }

@@ -1,19 +1,3 @@
-// Full-tick stage (M3 of docs/gpu_physics.md).
-//
-// Runs the whole PHYSICS phase (begin, gravity, collision, integrate, select,
-// publish, adapt) through the scheduler on two identical worlds — one with the
-// CPU solver, one with the GPU backend — and reports ms per tick. The
-// solve-level stages price the GPU work in isolation; this one prices the whole
-// tick around it, which is what a backend swap actually changes. The brute-force
-// mode is where the deferred finish pays off: the serial collision pass runs
-// while the GPU solve is still in flight.
-//
-// The tree rebuilds every tick (interval 0), matching the shipped app config:
-// the `time` multiplier makes the rebuild accumulator exceed any interval in a
-// single step.
-//
-// Usage:
-//   odin run bench -o:speed -- gpu-tick [n] [depth] [theta] [ticks] [samples] [octree|brute]
 package main
 
 import ecs "engine:ecs"
@@ -55,13 +39,12 @@ _gpu_tick_world :: proc(
 	)
 	if solver.submit != nil {physics.physics_set_gravity_solver(w, solver)}
 	ecs.world_freeze(w)
-	s = ecs.scheduler_create(foundation.default_job_system())
+	s = ecs.scheduler_create(&foundation.default_job_system)
 	physics.physics_register_systems(s)
 	_ = ecs.scheduler_finalize(s)
 	return
 }
 
-// Median milliseconds of one scheduler-run PHYSICS phase.
 _gpu_tick_measure :: proc(w: ^ecs.World, s: ^ecs.Scheduler, ticks: int) -> f64 {
 	dt := f32(SIM_DT)
 	_ = ecs.scheduler_run(s, .PHYSICS, w, dt)
@@ -102,7 +85,6 @@ gpu_tick_run :: proc(args: []string) {
 		return
 	}
 
-	// The bench owns the headless compute context; the solver borrows it.
 	compute, compute_ok := vk.compute_init_headless()
 	if !compute_ok {
 		fmt.eprintfln("gpu-tick: cannot create a headless compute context")
@@ -118,8 +100,6 @@ gpu_tick_run :: proc(args: []string) {
 	info := physics_gpu.gpu_gravity_info(solver)
 
 	ensure_workers(REF_WORKERS)
-	// The tree rebuilds every tick for the octree sweep; the brute-force path
-	// ignores the interval.
 	interval := f32(0)
 	if algorithm == .OCTREE {interval = 0}
 	cpu_world, cpu_scheduler := _gpu_tick_world(n, depth, theta, algorithm, interval, {})
@@ -136,9 +116,6 @@ gpu_tick_run :: proc(args: []string) {
 	defer ecs.world_destroy(gpu_world)
 	defer ecs.scheduler_destroy(gpu_scheduler)
 
-	// Accuracy: one tick from identical initial conditions. The metric is
-	// relative to each body's position, so it stays meaningful for a scene this
-	// spread out.
 	dt := f32(SIM_DT)
 	_ = ecs.scheduler_run(cpu_scheduler, .PHYSICS, cpu_world, dt)
 	ecs.world_flush(cpu_world)

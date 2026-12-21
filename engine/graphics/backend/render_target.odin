@@ -3,10 +3,6 @@ package vk
 import "core:log"
 import "vendor:vulkan"
 
-// A render destination: image + view + format + extent. Swapchain targets are
-// borrowed from the swapchain (owned = false); offscreen targets own their image
-// and dedicated memory. Having one type for both is what lets a future frame
-// graph treat every attachment the same way.
 @(private)
 Render_Target :: struct {
 	gpu:    ^GPU,
@@ -81,9 +77,6 @@ render_target_init :: proc(gpu: ^GPU, desc: Render_Target_Desc) -> (result: Rend
 	return tmp, true
 }
 
-// Wraps an image/view owned by someone else (the swapchain). The returned target
-// must not be passed to render_target_destroy; it is only a barrier/render
-// descriptor for the frame.
 @(private)
 render_target_borrow :: proc(
 	gpu: ^GPU,
@@ -114,9 +107,6 @@ render_target_destroy :: proc(self: ^Render_Target) {
 	self.owned = false
 }
 
-// image_barrier is the single place that knows about layouts. Every layout
-// transition in the frame goes through it, so adding a pass does not scatter
-// stage/access masks across the renderer.
 @(private)
 image_barrier :: proc(
 	cmd: vulkan.CommandBuffer,

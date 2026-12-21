@@ -11,9 +11,6 @@ GPU :: struct {
 	device:                      vulkan.Device,
 	graphics_queue:              vulkan.Queue,
 	present_queue:               vulkan.Queue,
-	// Compute queue used by the GPU solver and the headless bench context. A
-	// dedicated compute family is preferred; otherwise a second queue from the
-	// graphics family (or, on single-queue families, the graphics queue itself).
 	compute_queue:               vulkan.Queue,
 	compute_queue_family_index:  u32,
 	compute_queue_is_dedicated:  bool,
@@ -34,8 +31,6 @@ GPU :: struct {
 @(private)
 DEVICE_EXTENSIONS :: []cstring{vulkan.KHR_SWAPCHAIN_EXTENSION_NAME}
 
-// Features the engine relies on. All of them are core in Vulkan 1.3/1.4, so the
-// physical device must expose them (no extension fallbacks are implemented).
 @(private)
 DeviceFeatures :: struct {
 	vulkan11:  vulkan.PhysicalDeviceVulkan11Features,
@@ -66,10 +61,6 @@ gpu_init :: proc(window: ^Window) -> (result: GPU, ok: bool) {
 	return tmp, true
 }
 
-// gpu_init_headless creates a device without window or surface for compute-only
-// consumers (the bench and the GPU physics package). The loader's exported
-// vkGetInstanceProcAddr is used because GLFW's wrapper requires an initialized
-// window system.
 gpu_init_headless :: proc() -> (result: GPU, ok: bool) {
 	tmp := GPU{debug_logger = context.logger}
 	committed := false
@@ -140,8 +131,6 @@ _gpu_create_instance :: proc(self: ^GPU, headless: bool) -> bool {
 	extension_names := make([dynamic]cstring, 0, 2)
 	defer delete(extension_names)
 	if !headless {
-		// GLFW owns the surface extensions, so they are only requested with a
-		// window; a headless instance needs no platform extensions at all.
 		glfw_exts := glfw.GetRequiredInstanceExtensions()
 		for extension in glfw_exts {append(&extension_names, extension)}
 	}
@@ -162,7 +151,6 @@ _gpu_create_debug_messenger :: proc(self: ^GPU) {
 		messageType     = {.GENERAL, .VALIDATION, .PERFORMANCE},
 		pfnUserCallback = _debug_utils_callback,
 	}
-	// A failure here is not fatal: validation output just falls back to stdout.
 	if vulkan.CreateDebugUtilsMessengerEXT(self.instance, &messenger_info, nil, &self.debug_messenger) != .SUCCESS {
 		log.warnf("[VULKAN]     Failed to create debug utils messenger, falling back to stdout")
 	} else {
@@ -170,8 +158,6 @@ _gpu_create_debug_messenger :: proc(self: ^GPU) {
 	}
 }
 
-// Routes validation/best-practice messages into the engine logger. The layer
-// itself is enabled externally (Vulkan Configurator / loader env), never here.
 @(private)
 _debug_utils_callback :: proc "system" (
 	severity: vulkan.DebugUtilsMessageSeverityFlagsEXT,
@@ -198,12 +184,8 @@ QueueFamilyIndices :: struct {
 	graphics_family: Maybe(u32),
 	present_family:  Maybe(u32),
 	compute_family:  Maybe(u32),
-	// Which queue inside `compute_family` to fetch. Two when compute shares the
-	// graphics family and that family exposes a second queue; zero otherwise.
 	compute_queue_index: u32,
 	compute_dedicated:   bool,
-	// True when the family has only one queue: compute then aliases the graphics
-	// queue handle and submissions must not overlap on the host side.
 	compute_queue_is_shared: bool,
 	compute_timestamp_bits:  u32,
 }
@@ -261,7 +243,6 @@ _gpu_rate_device :: proc(self: ^GPU, device: vulkan.PhysicalDevice, headless: bo
 	if !features.available {return 0, false}
 	queue_family := _gpu_find_queue_families(self, device, !headless)
 	if headless {
-		// A headless context only needs a compute queue.
 		if queue_family.compute_family == nil {return 0, false}
 	} else if !queue_family_indices_complete(queue_family) {return 0, false}
 	if !headless {
@@ -308,8 +289,6 @@ _gpu_create_logical_device :: proc(self: ^GPU, headless: bool) -> bool {
 		return false
 	}
 
-	// One queue per family by default; the graphics family gets a second queue
-	// when compute has to share it, so the two threads submit to distinct queues.
 	requests: [dynamic]Queue_Request; defer delete(requests)
 	if graphics := indices.graphics_family; graphics != nil {_add_queue_request(&requests, graphics.?, 1)}
 	if present := indices.present_family; present != nil {_add_queue_request(&requests, present.?, 1)}
@@ -327,15 +306,12 @@ _gpu_create_logical_device :: proc(self: ^GPU, headless: bool) -> bool {
 		append(&queue_infos, vulkan.DeviceQueueCreateInfo{sType=.DEVICE_QUEUE_CREATE_INFO,queueFamilyIndex=request.family,queueCount=request.count,pQueuePriorities=&queue_priorities[0]})
 	}
 
-	// Chained core-feature structs replace the deprecated pEnabledFeatures field.
 	features11 := vulkan.PhysicalDeviceVulkan11Features{sType = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES}
 	features12 := vulkan.PhysicalDeviceVulkan12Features{sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, timelineSemaphore = true}
 	features13 := vulkan.PhysicalDeviceVulkan13Features{sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, dynamicRendering = true, synchronization2 = true}
 	features14 := vulkan.PhysicalDeviceVulkan14Features{sType = .PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, pushDescriptor = true, maintenance5 = true, maintenance6 = true}
 	features11.pNext = &features12; features12.pNext = &features13; features13.pNext = &features14
 
-	// A headless device never presents, so the swapchain extension is not
-	// requested there.
 	enabled_extension_count: u32
 	enabled_extension_names: [^]cstring
 	if !headless {
@@ -402,10 +378,6 @@ _gpu_query_swap_chain_support :: proc(self: ^GPU, device: vulkan.PhysicalDevice)
 	return details
 }
 
-// _gpu_find_queue_families scans every family (no early exit, so the compute
-// policy sees all candidates) and picks the compute queue: a dedicated
-// compute-only family if there is one, otherwise a queue from the graphics
-// family when it supports compute.
 @(private)
 _gpu_find_queue_families :: proc(self: ^GPU, device: vulkan.PhysicalDevice, has_surface: bool) -> QueueFamilyIndices {
 	indices: QueueFamilyIndices

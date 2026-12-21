@@ -3,10 +3,6 @@ package vk
 import "base:intrinsics"
 import "vendor:vulkan"
 
-// GPU instance vertex stream. The front owns which bodies are drawn and their
-// per-frame columns; this file owns the packed layout, the per-frame buffers
-// and the uploads the frame command buffer needs.
-
 @(private)
 InstanceBuffer :: struct {
 	gpu:      ^GPU,
@@ -34,8 +30,6 @@ instance_buffer_ensure :: proc(self: ^InstanceBuffer, count: int) {
 	for &buffer in self.buffers {buffer_destroy(&buffer)}
 	size := vulkan.DeviceSize(size_of(InstanceData) * vulkan.DeviceSize(max(count, 1)))
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
-		// Runtime reallocation has no recovery path. The storage usage lets the
-		// direct-rendering pack write the buffer from compute (M5).
 		buffer, created := buffer_init(self.gpu, size, {.VERTEX_BUFFER, .STORAGE_BUFFER}, .HostVisible)
 		assert(created, "failed to create instance buffer")
 		self.buffers[i] = buffer
@@ -44,14 +38,6 @@ instance_buffer_ensure :: proc(self: ^InstanceBuffer, count: int) {
 	self.has_data = {}
 }
 
-// instance_buffer_write_static packs the entity-indexed radius/selection
-// columns into every frame's vertex buffer once, at init. `bodies` is the
-// draw-slot -> entity mapping: entry `slot` names the entity whose radius and
-// selection belong in that vertex slot. The same order the snapshot publishes
-// positions in, so the per-frame columns update the matching slots.
-//
-// The backend stays engine-agnostic: the front converts its body view into these
-// plain columns.
 @(private)
 instance_buffer_write_static :: proc(self: ^InstanceBuffer, bodies: []u32, radii: []f32, selected: []u8) {
 	count := len(bodies)
@@ -104,7 +90,6 @@ instance_buffer_bind :: proc(
 	binding: u32,
 ) {
 	assert(frame < MAX_FRAMES_IN_FLIGHT, "instance frame index out of range")
-	// No static data (empty scene) is a legitimate state, not an error.
 	if !self.has_data[frame] || self.buffers[frame].buffer == 0 {return}
 	offset: vulkan.DeviceSize = 0
 	vulkan.CmdBindVertexBuffers(cmd, binding, 1, &self.buffers[frame].buffer, &offset)

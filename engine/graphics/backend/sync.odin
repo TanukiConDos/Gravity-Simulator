@@ -3,17 +3,6 @@ package vk
 import "core:log"
 import "vendor:vulkan"
 
-// GPU synchronization primitives shared by the compute context: a timeline
-// semaphore, buffer memory barriers and timestamp queries.
-
-// Timeline semaphore: a monotonic 64-bit counter signaled by queue submissions
-// and waitable on both sides — the host with vkWaitSemaphores, the device with
-// SemaphoreSubmitInfo.value. One context owns one timeline; the submitting
-// thread advances it and consumers wait on a specific value.
-// Timeline semaphore: a monotonic 64-bit counter signaled by queue submissions
-// and waitable on both sides — the host with vkWaitSemaphores, the device with
-// SemaphoreSubmitInfo.value. One context owns one timeline; the submitting
-// thread advances it and consumers wait on a specific value.
 Timeline :: struct {
 	device:    vulkan.Device,
 	semaphore: vulkan.Semaphore,
@@ -47,23 +36,17 @@ timeline_destroy :: proc(self: ^Timeline) {
 	self^ = {}
 }
 
-// timeline_next reserves the next value. Only the submitting thread calls it.
 @(private)
 timeline_next :: proc(self: ^Timeline) -> u64 {
 	self.value += 1
 	return self.value
 }
 
-// timeline_value reads the timeline's current counter without blocking.
 @(private)
 timeline_value :: proc(self: ^Timeline) -> u64 {
 	return semaphore_counter(self.device, self.semaphore)
 }
 
-// semaphore_counter reads a timeline semaphore's current value without waiting.
-// The render-view vending protocol uses it to tell whether the frame that last
-// read a render set has completed. A zero handle means "no timeline" and reads
-// as zero.
 semaphore_counter :: proc(device: vulkan.Device, semaphore: vulkan.Semaphore) -> u64 {
 	if semaphore == 0 {return 0}
 	value: u64
@@ -74,9 +57,6 @@ semaphore_counter :: proc(device: vulkan.Device, semaphore: vulkan.Semaphore) ->
 	return value
 }
 
-// timeline_wait blocks the host until the timeline reaches `value`; a value of
-// zero is "nothing signaled yet" and returns immediately. A failure here means
-// the device was lost, so it follows the wait-on-fence error path.
 @(private)
 timeline_wait :: proc(self: ^Timeline, value: u64) {
 	if value == 0 {return}
@@ -93,8 +73,6 @@ timeline_wait :: proc(self: ^Timeline, value: u64) {
 	)
 }
 
-// buffer_barrier is the buffer counterpart of image_barrier: every transition
-// between a transfer, a dispatch and a host read goes through it.
 buffer_barrier :: proc(
 	cmd: vulkan.CommandBuffer,
 	buffer: vulkan.Buffer,
@@ -122,8 +100,6 @@ buffer_barrier :: proc(
 	vulkan.CmdPipelineBarrier2(cmd, &dependency)
 }
 
-// Timestamp query pool. Two queries per sample bracket the dispatch loop; the
-// results are read after the submission completed, so WAIT never stalls.
 @(private)
 Timestamps :: struct {
 	device: vulkan.Device,

@@ -1,12 +1,3 @@
-// Headless GPU plumbing stage.
-//
-// Creates a windowless compute context and runs the transfer -> dispatch ->
-// transfer probe, verifying the result and reporting the dispatch cost plus the
-// host submit->wait round trip (the latency floor a GPU physics solver pays per
-// tick).
-//
-// Usage:
-//   odin run bench -o:speed -- gpu [elements] [dispatches] [samples]
 package main
 
 import vk "engine:graphics/backend"
@@ -15,8 +6,6 @@ import "core:log"
 import "core:os"
 
 gpu_run :: proc(args: []string) {
-	// The bench itself only prints via fmt; the engine reports Vulkan failures
-	// through the logger, so give the stage one instead of swallowing them.
 	context.logger = log.create_console_logger(.Info)
 	elements := 1_000_000
 	iterations := 100

@@ -13,19 +13,9 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
-// Gameplay hot reload. `game/` is compiled to a shared library in the background
-// and swapped in on the physics thread at a fixed-step boundary. The host world
-// and the `Game_State` blob survive the swap; library globals do not.
-//
-// The build runs on its own thread so the main loop never blocks on the Odin
-// compiler. A failed build/load logs the compiler output and leaves the running
-// library untouched.
-
 GAME_POLL_MS :: 250.0
 GAME_BUILD_DIR :: "build"
 GAME_PACKAGE :: "game"
-// Extra entity slots reserved before `world_freeze`, so gameplay can spawn
-// bodies at runtime without growing pool columns.
 GAME_SPAWN_HEADROOM :: 1024
 
 @(private)
@@ -38,17 +28,11 @@ Game_Library :: struct {
 	_lib:        dynlib.Library,
 }
 
-// Host wiring the package needs from the application. It deliberately avoids
-// importing `package main`: the app supplies its frame-source reseed callback
-// and the opaque pointer it wants back.
 Host :: struct {
 	world:       ^ecs.World,
 	input:       ^gfx.Input_State,
-	// Called on the physics thread after a spawn/despawn; the app marks its
-	// renderer's static columns dirty. `reseed_user` is passed back unchanged.
 	reseed:      proc(user: rawptr),
 	reseed_user: rawptr,
-	// Used by the background build thread (threads start with a default context).
 	logger:      log.Logger,
 }
 
@@ -60,8 +44,6 @@ Game :: struct {
 	reseed:       proc(user: rawptr),
 	reseed_user:  rawptr,
 	logger:       log.Logger,
-	// Atomic snapshot handed to the library; the raw pointer belongs to the main
-	// thread and must not be read field-by-field from the physics thread.
 	input_snapshot: gfx.Input_State,
 
 	lib:          Game_Library,
@@ -72,7 +54,6 @@ Game :: struct {
 
 	watches:   [dynamic]foundation.File_Watch,
 	last_poll: time.Tick,
-
 
 	builder:         ^thread.Thread,
 	build_mutex:     sync.Mutex,
@@ -99,8 +80,6 @@ game_init :: proc(enabled: bool, host: Host) -> ^Game {
 	h.enabled = true
 	h.first_load = true
 	h.last_poll = time.tick_now()
-	// Must run before `world_freeze`; the callback-based ABI keeps this resource
-	// alive across library swaps.
 	h.state = ecs.world_resource(host.world, game_api.Game_State)
 	if h.state == nil {
 		log.errorf("[GAME] Cannot register Game_State; hot gameplay disabled")
@@ -153,8 +132,6 @@ game_destroy :: proc(h: ^Game) {
 	free(h)
 }
 
-// game_poll runs on the main thread: cheap mtime checks plus a coalesced
-// build request. The swap itself happens on the physics thread.
 game_poll :: proc(h: ^Game) {
 	if h == nil || !h.enabled {return}
 	if time.duration_milliseconds(time.tick_diff(h.last_poll, time.tick_now())) < GAME_POLL_MS {
@@ -177,8 +154,6 @@ game_poll :: proc(h: ^Game) {
 	log.infof("[GAME] source changed; rebuilding")
 }
 
-// game_physics_tick runs on the physics thread inside the fixed-step loop.
-// It consumes a finished build at a clean boundary, then calls the live tick.
 game_physics_tick :: proc(h: ^Game, dt: f32) {
 	if h == nil || !h.enabled {return}
 	if path := _game_take_pending(h); len(path) > 0 {
@@ -190,18 +165,12 @@ game_physics_tick :: proc(h: ^Game, dt: f32) {
 	h.lib.tick(&ctx, dt)
 }
 
-// game_after_flush runs on the physics thread after deferred structural
-// changes have been applied. Any spawn/despawn bumps the world revision; refresh
-// the renderer's static columns once per changed revision so a body removed by
-// `world_flush` stops occupying a draw slot on the next frame.
 game_after_flush :: proc(h: ^Game) {
 	if h == nil || !h.enabled || !h.loaded || h.reseed == nil {return}
 	if h.world.revision == h.last_revision {return}
 	h.last_revision = h.world.revision
 	h.reseed(h.reseed_user)
 }
-
-// --- host callbacks -------------------------------------------------------
 
 @(private)
 _game_context :: proc(h: ^Game) -> game_api.Game_Context {
@@ -228,8 +197,6 @@ _game_context :: proc(h: ^Game) -> game_api.Game_Context {
 	}
 }
 
-// --- watching / building --------------------------------------------------
-
 @(private)
 _game_request_build :: proc(h: ^Game) {
 	sync.lock(&h.build_mutex)
@@ -250,7 +217,6 @@ _game_watch_dir :: proc(h: ^Game, dir: string) {
 		if !strings.has_suffix(fi.name, ".odin") {continue}
 		append(&h.watches, foundation.watch_file(strings.clone(fi.fullpath)))
 	}
-	// The directory's own mtime catches files being added/removed.
 	append(&h.watches, foundation.watch_file(strings.clone(dir)))
 }
 

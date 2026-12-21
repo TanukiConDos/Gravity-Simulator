@@ -1,150 +1,38 @@
 package main
 
-import app "engine:app"
+import "app"
 import ecs "engine:ecs"
 import foundation "engine:foundation"
 import physics "engine:physics"
+import "core:encoding/json"
 import "core:log"
 import "core:math/rand"
 import "core:os"
-import "core:strconv"
 import "core:strings"
 
-// Application entry point: a gravity/planet simulation. Everything reusable
-// (window, Vulkan, renderer, ECS/physics assembly, hot reload, loops) lives
-// under `engine/`; this package only describes the planets to simulate.
-
-// Initial conditions read from a scene file, before they become ECS bodies.
 @(private)
 _Scene_Body :: struct {
-	position: [3]f32,
-	velocity: [3]f32,
-	mass:     f64,
-	radius:   f32,
+	position: [3]f32 `json:"position"`,
+	velocity: [3]f32 `json:"velocity"`,
+	mass:     f64    `json:"mass"`,
+	radius:   f32    `json:"radius"`,
 }
 
 @(private)
-_read_json_scene :: proc(
-	filename: string,
-) -> (
-	bodies: ^[dynamic]_Scene_Body,
-	success: bool,
-) {
-	data, err := os.read_entire_file(
-		filename,
-		context.temp_allocator,
-	); if err != nil {return nil, false}
-	text := string(data); bodies = new([dynamic]_Scene_Body)
-	pos := 0; _skip_whitespace(text, &pos)
-	if pos >= len(text) || text[pos] != '[' {return bodies, true}
-	pos += 1
-	for {
-		_skip_whitespace(text, &pos)
-		if pos >= len(text) {break}
-		if text[pos] == ']' {break}
-		if text[pos] == '{' {obj := _parse_object(text, &pos); append(bodies, obj)} else {break}
-		_skip_whitespace(text, &pos)
-		if pos < len(text) && text[pos] == ',' {pos += 1}
+_read_json_scene :: proc(filename: string) -> (bodies: []_Scene_Body, success: bool) {
+	data, read_err := os.read_entire_file(filename, context.temp_allocator)
+	if read_err != nil {
+		log.errorf("[SCENE] Cannot read %s", filename)
+		return nil, false
+	}
+	if err := json.unmarshal(data, &bodies); err != nil {
+		log.errorf("[SCENE] Cannot parse %s: %v", filename, err)
+		delete(bodies)
+		return nil, false
 	}
 	return bodies, true
 }
 
-@(private)
-_skip_whitespace :: proc(text: string, pos: ^int) {for pos^ < len(text) {switch
-		text[pos^] {case ' ', '\t', '\n', '\r':
-			pos^ += 1; case:
-			return}}}
-
-@(private)
-_parse_object :: proc(text: string, pos: ^int) -> _Scene_Body {
-	obj: _Scene_Body; pos^ += 1
-	for {
-		_skip_whitespace(text, pos); if pos^ >= len(text) {break}
-		if text[pos^] == '}' {pos^ += 1; break}
-		if text[pos^] == ',' {pos^ += 1; continue}
-		key := _parse_string(text, pos)
-		_skip_whitespace(text, pos)
-		if pos^ < len(text) && text[pos^] == ':' {pos^ += 1}
-		switch key {
-		case "mass":
-			obj.mass = _parse_number(text, pos)
-		case "position":
-			buf: [8]f64
-			n := _parse_array(text, pos, buf[:])
-			if n >= 3 {obj.position = {f32(buf[0]), f32(buf[1]), f32(buf[2])}}
-		case "radius":
-			obj.radius = f32(_parse_number(text, pos))
-		case "velocity":
-			buf: [8]f64
-			n := _parse_array(text, pos, buf[:])
-			if n >= 3 {obj.velocity = {f32(buf[0]), f32(buf[1]), f32(buf[2])}}
-		case:
-			_skip_value(text, pos)
-		}
-	}
-	return obj
-}
-
-@(private)
-_parse_string :: proc(text: string, pos: ^int) -> string {_skip_whitespace(text, pos); if pos^ >=
-		   len(text) ||
-	   text[pos^] != '"' {return ""}
-	pos^ += 1
-	start := pos^
-	for pos^ < len(text) && text[pos^] != '"' {pos^ += 1}
-	result := text[start:pos^]
-	if pos^ < len(text) {pos^ += 1}
-	return result}
-@(private)
-_parse_number :: proc(text: string, pos: ^int) -> f64 {_skip_whitespace(text, pos); start := pos^
-	for pos^ <
-	    len(
-		    text,
-	    ) {c := text[pos^]; if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' {pos^ += 1} else {break}}
-	val, parse_ok := strconv.parse_f64(text[start:pos^])
-	if !parse_ok {log.warnf("[SCENE] Malformed number in scene file: %q", text[start:pos^])}
-	return val}
-@(private)
-// Parses a JSON number array into `out` and returns how many values were
-// present. The caller supplies a stack buffer so the parser allocates nothing;
-// only the first three components are consumed, and any extra values are counted
-// but dropped (with a warning) so the cursor still advances past them.
-_parse_array :: proc(text: string, pos: ^int, out: []f64) -> int {count := 0
-	_skip_whitespace(text, pos)
-	if pos^ >= len(text) || text[pos^] != '[' {return 0}
-	pos^ += 1
-	for {_skip_whitespace(text, pos); if pos^ >= len(text) {break}; if text[pos^] == ']' {pos^ += 1
-			break}
-		if text[pos^] == ',' {pos^ += 1; continue}
-		value := _parse_number(text, pos)
-		if count < len(out) {out[count] = value}
-		count += 1}
-	if count > len(out) {log.warnf("[SCENE] array has %d values; keeping the first %d", count, len(out))}
-	return count}
-@(private)
-_skip_value :: proc(text: string, pos: ^int) {_skip_whitespace(text, pos); if pos^ >=
-	   len(text) {return}
-	switch
-	text[pos^] {case '"':
-		_parse_string(text, pos); case '[':
-		depth := 1; pos^ += 1; for pos^ < len(text) && depth > 0 {switch text[pos^] {case '[':
-				depth += 1; case ']':
-				depth -= 1}; pos^ += 1}; case '{':
-		depth := 1; pos^ += 1; for pos^ < len(text) && depth > 0 {switch text[pos^] {case '{':
-				depth += 1; case '}':
-				depth -= 1}; pos^ += 1}; case:
-		for pos^ < len(text) {c := text[pos^]; if c == ',' ||
-			   c == '}' ||
-			   c == ']' ||
-			   c == ' ' ||
-			   c == '\t' ||
-			   c == '\n' ||
-			   c == '\r' {break}
-			pos^ += 1}}}
-
-// setup populates the world from the configured scene or the random generator.
-// It runs before physics_init, so body pools are created on demand and the render
-// snapshot is sized from the final body count.
 @(private)
 _setup :: proc(world: ^ecs.World, config: ^foundation.Config) -> bool {
 	switch config.system_creation_mode {
@@ -160,12 +48,11 @@ _setup :: proc(world: ^ecs.World, config: ^foundation.Config) -> bool {
 sim_file_init :: proc(world: ^ecs.World, config: ^foundation.Config) {
 	path := strings.concatenate({"./scenes/", config.filename}, context.temp_allocator)
 	bodies, success := _read_json_scene(path)
-	if !success || bodies == nil {
-		log.errorf("Failed to load scene: %s", path)
-		bodies = new([dynamic]_Scene_Body)
+	if !success {
+		return
 	}
-	defer {delete(bodies^); free(bodies)}
-	ecs.world_reserve(world, len(bodies^) + 1)
+	defer delete(bodies)
+	ecs.world_reserve(world, len(bodies) + 1)
 	for body in bodies {
 		physics.body_spawn(
 			world,

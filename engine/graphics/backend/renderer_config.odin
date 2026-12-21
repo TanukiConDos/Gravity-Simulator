@@ -3,10 +3,6 @@ package vk
 import gfx "engine:graphics/shared"
 import "vendor:vulkan"
 
-// Single source of truth for the renderer's Vulkan wiring. Adding a vertex
-// stream, a shader or a push descriptor means editing this file (and the GLSL
-// interface); pipeline.odin derives the rest.
-
 @(private)
 MESH_BINDING :: u32(0)
 @(private)
@@ -23,9 +19,6 @@ RENDERER_SHADERS := [?]Shader_Spec{
 	{job = "main.frag"},
 }
 
-// Second color output of the main pass: the instance ID (1-based), so a zero
-// pixel means "nothing hit". It is written by the same draw as the swapchain
-// color, so no separate pick pass is needed; the format is not the swapchain's.
 @(private)
 PICK_COLOR_FORMAT :: vulkan.Format.R32_UINT
 
@@ -45,17 +38,14 @@ RENDERER_PUSH_BINDINGS := [?]Push_Binding_Spec{
 	},
 }
 
-// Direct rendering (M5): when a GPU gravity backend owns the world, a compute
-// pass packs the solver's buffers into the instance vertex buffer instead of the
-// CPU reading the snapshot. The pass runs on the frame's graphics queue and the
-// frame submission waits on the solver's timeline value before it.
 @(private)
 DIRECT_SHADER :: "instance_pack"
 
-// Must match the shader's local_size_x; used only to size the dispatch.
+// Must match instance_pack.comp local_size_x.
 @(private)
 DIRECT_WORKGROUP :: 256
 
+// Bindings must match instance_pack.comp.
 @(private)
 DIRECT_SET :: u32(0)
 @(private)

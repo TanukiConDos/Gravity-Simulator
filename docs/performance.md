@@ -12,7 +12,7 @@ Unless noted, numbers are from a release build
 ## Two regimes
 
 - **CPU backend** (`gravity_backend = CPU`, default): the octree solve is
-  parallelised with `parallel_for`, collision resolution is serial by design, and
+  parallelised with `job_system_parallel_for`, collision resolution is serial by design, and
   every tick copies a `RenderSnapshot`. Dominated by the octree traversal (and,
   for `BRUTE_FORCE`, by collision).
 - **GPU backend** (`gravity_backend = GPU`): the solve dispatches on a separate
@@ -44,6 +44,20 @@ rebuild-every-tick solve).
 | **Tiled SIMD all-pairs brute force** (`core:simd`, 8×f32 SoA scratch, GPU's cancelled form). `physics_system.odin` | CPU brute solve 3.4× (32.5→9.5 ms @4096); CPU brute tick 2.2× (42.6→19.2 ms) |
 | **Parallel brute-collision broad phase** with an exact serial replay in dense-list order. `physics_system.odin` | GPU brute tick 3.9× (9.9→2.55 ms @4096); bit-identical collision result |
 | **Skip the snapshot copy on the GPU render path** + a liveness flag that returns the renderer to the snapshot after a mid-run GPU failure. `physics_system.odin`, `renderer.odin` | perf-neutral (~0.05 ms copy), but fixes the "stale GPU buffers forever" gap |
+
+Solver implementation notes: the SIMD brute solve uses a 7-column SoA scratch
+(`x, y, z, mass, acc x, y, z`) indexed by dense body position and explicit
+unaligned loads/stores (the plain `[]f32` columns can sit at any 4-byte offset).
+Eight lanes use an f32 `sqrt` instead of the scalar reference's f64-widened one
+(relative difference ~1e-7, covered by GPU parity gates); the cancelled
+`G * m_other / dist_sq` form avoids f32 overflow and the third-law kick/symmetry
+is kept in place. Accumulation order is fixed by the tile walk and
+`reduce_add_bisect`, so results are deterministic. The octree solve sizes its
+chunk count to `worker_count * PARALLEL_CHUNKS_PER_WORKER * PARALLEL_MIN_CHUNK`
+so `job_system_parallel_for`'s regrouping collapses to the previous task
+granularity: sparse-scene balance is preserved while per-chunk contact lists
+remove dense-scene contention; lists are merged into `collision_contacts` before
+the existing sort/resolve.
 
 ### Investigated, no change
 
@@ -109,4 +123,8 @@ Optimizations must not regress: the octree fold/gravity equivalence
 (`test_octree_force_collect_equivalence`), CPU/GPU acceleration and exact-contact
 parity, the CPU tree-build parity, deterministic collision order, the fixed
 timestep, the world-ownership/freeze rules, and the submit/finish CPU fallback
-contract.
+contract. Acceleration parity is f32-rounding tolerance rather than bit-identical
+(GPU ordered-pair evaluation order differs, and GPU tree centers of mass are f32
+while the CPU uses f64); contact sets stay exact. GPU tree-build parity compares
+leaf cells, body sets and metrics; node IDs and within-leaf order may differ
+because of atomic scatter.

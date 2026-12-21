@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Rebuilds the SPIR-V fixtures used by the shader reflection tests.
 set -euo pipefail
 
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

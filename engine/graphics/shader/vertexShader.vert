@@ -12,7 +12,7 @@ layout(location = 3) in float instanceRadius;
 layout(location = 4) in int instanceSelected;
 
 layout(location = 0) out vec3 fragColor;
-// Instance index + 1 so that 0 can mean "no hit" in the ID attachment.
+// Instance index + 1 so 0 means "no hit" in the ID attachment.
 layout(location = 1) flat out uint fragId;
 
 void main() {

@@ -6,28 +6,10 @@ import physics "engine:physics"
 import ecs "engine:ecs"
 import "core:log"
 
-// GPU octree build (docs/gpu_physics.md). One build reproduces the CPU
-// builder's structure exactly (see `shader/tree_build.comp`), so the traversal
-// consumes the same multipole tree the CPU path would have produced.
-//
-// The kernels live in one GLSL source compiled six times (`tree_build_0..5.spv`)
-// and run in one command buffer:
-//
-//   init  -> setup -> root -> level 0 .. level max_depth -> com max_depth .. com 0
-//         -> order finalize -> control readback
-//
-// The level and COM passes are indirect: the per-level counts live in the
-// control block and are written by the previous pass on the device, so a level
-// with no cells costs a no-op dispatch instead of a host readback per level.
-//
-// Only the control block comes back to the host (a few hundred bytes) for the
-// tree metrics; the tree itself stays on the GPU.
-
 @(private)
 TREE_BUILD_STAGES :: 6
 
 @(private)
-// Manifest job names (`engine/graphics/shader/manifest.odin`).
 TREE_BUILD_SHADERS: [TREE_BUILD_STAGES]string = {
 	"tree_build_0",
 	"tree_build_1",
@@ -47,7 +29,7 @@ TREE_BUILD_NAMES: [TREE_BUILD_STAGES]string = {
 	"tree_build_order",
 }
 
-// Must match the `#if TREE_BUILD_STAGE` blocks in the shader.
+// Stage order must match TREE_BUILD_STAGE in tree_build.comp.
 @(private)
 TREE_BUILD_INIT :: 0
 @(private)
@@ -67,8 +49,7 @@ TREE_BUILD_WORKGROUP :: 256
 @(private)
 TREE_BUILD_MAX_LEVELS :: physics.MAX_DEPTH_CAP + 2
 
-// Mirrors the shader's `Control`. `level_dispatch`/`com_dispatch` double as the
-// indirect dispatch commands, so they are tightly packed (three u32 each).
+// Mirrors tree_build.comp `Control`; dispatch fields are tightly packed.
 @(private)
 Tree_Build_Control :: struct {
 	nodes_top:       u32,
@@ -118,26 +99,20 @@ Tree_Build_Order_Push :: struct {
 
 @(private)
 TREE_BUILD_BINDINGS: [TREE_BUILD_STAGES][]u32 = {
-	// init: control
 	{0},
-	// setup: bodies, radii, live, order_a, control
 	{0, 1, 2, 3, 4},
-	// root: nodes, cells, control
 	{0, 1, 2},
-	// level: nodes, bodies, order_a, order_b, cells, control
 	{0, 1, 2, 3, 4, 5},
-	// com: nodes, bodies, order_a, order_b, cells, control
 	{0, 1, 2, 3, 4, 5},
-	// order: order_a, order_b, order_out, control
 	{0, 1, 2, 3},
 }
 
 @(private)
 Gpu_Tree_Build :: struct {
 	pipelines:      [TREE_BUILD_STAGES]gfx.Pipeline,
-	state_device:   gfx.Buffer, // nodes | cells | control
-	state_host:     gfx.Buffer, // control readback
-	orders_device:  gfx.Buffer, // order_a | order_b
+	state_device:   gfx.Buffer,
+	state_host:     gfx.Buffer,
+	orders_device:  gfx.Buffer,
 	live_host:      gfx.Buffer,
 	live_device:    gfx.Buffer,
 	nodes_offset:   u64,
@@ -151,8 +126,6 @@ Gpu_Tree_Build :: struct {
 	order_bytes:    u64,
 }
 
-// _gpu_tree_build_open registers the six build pipelines. `_gpu_tree_reserve`
-// must have run first: the descriptor bindings reference the reserved buffers.
 @(private)
 _gpu_tree_build_open :: proc(self: ^Gpu_Gravity) -> bool {
 	build := &self.tree.build
@@ -188,8 +161,6 @@ _gpu_tree_build_release :: proc(self: ^Gpu_Gravity) {
 	build.order_bytes = 0
 }
 
-// _gpu_tree_build_reserve sizes the build buffers from the body capacity. The
-// node arena matches the CPU tree's bound (`count * 8 + 1024` nodes).
 @(private)
 _gpu_tree_build_reserve :: proc(self: ^Gpu_Gravity, capacity, node_capacity: int) -> bool {
 	build := &self.tree.build
@@ -246,20 +217,11 @@ _gpu_tree_build_reserve :: proc(self: ^Gpu_Gravity, capacity, node_capacity: int
 }
 
 @(private)
-_tree_build_barrier :: proc(self: ^Gpu_Gravity, cmd: gfx.Command, buffer: gfx.Buffer, size: u64) {
-	graphic.compute_advance(self.compute, cmd, buffer, 0, size, indirect = true)
-}
-
-@(private)
 _tree_build_float_unkey :: proc(key: u32) -> f32 {
 	u := (key & 0x80000000) != 0 ? (key ~ 0x80000000) : (key ~ 0xffffffff)
 	return transmute(f32)u
 }
 
-
-// _gpu_tree_build runs one full build and returns its metrics. On success the
-// traversal buffers (`tree.nodes_device`, `tree.order_device`) hold the new
-// tree; on failure neither is usable and the caller falls back.
 @(private)
 _gpu_tree_build :: proc(
 	self: ^Gpu_Gravity,
@@ -282,9 +244,6 @@ _gpu_tree_build :: proc(
 	level_cap := clamp(max_depth, 0, physics.MAX_DEPTH_CAP)
 	levels := level_cap + 1
 
-	// Pool-indexed body columns plus the live list; both are also what the
-	// traversal uploads, so a rebuild followed by a solve re-uploads the same
-	// data (cheap next to the build).
 	view := physics.body_view(w)
 	max_entity: u32
 	for entity in bodies {
@@ -307,13 +266,12 @@ _gpu_tree_build :: proc(
 	cmd := graphic.compute_begin(self.compute)
 	control_size := build.control_bytes
 
-	_gpu_upload(self, cmd, self.bodies_host, self.bodies_device, entity_bytes)
-	_gpu_upload(self, cmd, self.radii_host, self.radii_device, radii_bytes)
-	_gpu_upload(self, cmd, build.live_host, build.live_device, live_bytes)
+	graphic.compute_upload(self.compute, cmd, self.bodies_host, self.bodies_device, entity_bytes)
+	graphic.compute_upload(self.compute, cmd, self.radii_host, self.radii_device, radii_bytes)
+	graphic.compute_upload(self.compute, cmd, build.live_host, build.live_device, live_bytes)
 
 	groups := u32((count + TREE_BUILD_WORKGROUP - 1) / TREE_BUILD_WORKGROUP)
 
-	// init: clear the control block.
 	graphic.compute_pass(
 		self.compute,
 		cmd,
@@ -321,9 +279,15 @@ _gpu_tree_build :: proc(
 		[]gfx.Bind{{binding = 0, buffer = build.state_device, offset = build.control_offset, size = control_size}},
 		{groups = {1, 1, 1}},
 	)
-	_tree_build_barrier(self, cmd, build.state_device, build.control_offset + control_size)
+	graphic.compute_advance(
+		self.compute,
+		cmd,
+		build.state_device,
+		0,
+		build.control_offset + control_size,
+		indirect = true,
+	)
 
-	// setup: bounds, counts and the initial order.
 	setup_binds := [5]gfx.Bind {
 		{binding = 0, buffer = self.bodies_device, size = self.bodies_device.size},
 		{binding = 1, buffer = self.radii_device, size = self.radii_device.size},
@@ -341,10 +305,23 @@ _gpu_tree_build :: proc(
 		&setup_push,
 		size_of(Tree_Build_Setup_Push),
 	)
-	_tree_build_barrier(self, cmd, build.state_device, build.control_offset + control_size)
-	_tree_build_barrier(self, cmd, build.orders_device, build.order_bytes * 2)
+	graphic.compute_advance(
+		self.compute,
+		cmd,
+		build.state_device,
+		0,
+		build.control_offset + control_size,
+		indirect = true,
+	)
+	graphic.compute_advance(
+		self.compute,
+		cmd,
+		build.orders_device,
+		0,
+		build.order_bytes * 2,
+		indirect = true,
+	)
 
-	// root
 	root_binds := [3]gfx.Bind {
 		{binding = 0, buffer = build.state_device, offset = build.nodes_offset, size = build.nodes_bytes},
 		{binding = 1, buffer = build.state_device, offset = build.cells_offset, size = build.cells_bytes},
@@ -360,11 +337,23 @@ _gpu_tree_build :: proc(
 		&root_push,
 		size_of(Tree_Build_Root_Push),
 	)
-	_tree_build_barrier(self, cmd, build.state_device, build.state_device.size)
-	_tree_build_barrier(self, cmd, build.orders_device, build.order_bytes * 2)
+	graphic.compute_advance(
+		self.compute,
+		cmd,
+		build.state_device,
+		0,
+		build.state_device.size,
+		indirect = true,
+	)
+	graphic.compute_advance(
+		self.compute,
+		cmd,
+		build.orders_device,
+		0,
+		build.order_bytes * 2,
+		indirect = true,
+	)
 
-	// level pass: one workgroup per cell per level, dispatched indirectly from
-	// the counts the previous level wrote.
 	level_binds := [6]gfx.Bind {
 		{binding = 0, buffer = build.state_device, offset = build.nodes_offset, size = build.nodes_bytes},
 		{binding = 1, buffer = self.bodies_device, size = self.bodies_device.size},
@@ -374,8 +363,22 @@ _gpu_tree_build :: proc(
 		{binding = 5, buffer = build.state_device, offset = build.control_offset, size = control_size},
 	}
 	for d in 0 ..< levels {
-		_tree_build_barrier(self, cmd, build.state_device, build.state_device.size)
-		_tree_build_barrier(self, cmd, build.orders_device, build.order_bytes * 2)
+		graphic.compute_advance(
+			self.compute,
+			cmd,
+			build.state_device,
+			0,
+			build.state_device.size,
+			indirect = true,
+		)
+		graphic.compute_advance(
+			self.compute,
+			cmd,
+			build.orders_device,
+			0,
+			build.order_bytes * 2,
+			indirect = true,
+		)
 		push := Tree_Build_Level_Push {
 			level     = u32(d),
 			src       = u32(d % 2),
@@ -400,12 +403,17 @@ _gpu_tree_build :: proc(
 		)
 	}
 
-	// COM pass, deepest level first: children are always one level below their
-	// parent, so bottom-up order is descending level order.
 	if levels > 0 {
 		for i in 0 ..< levels {
 			d := levels - 1 - i
-			_tree_build_barrier(self, cmd, build.state_device, build.state_device.size)
+			graphic.compute_advance(
+			self.compute,
+			cmd,
+			build.state_device,
+			0,
+			build.state_device.size,
+			indirect = true,
+		)
 			push := Tree_Build_Com_Push{level = u32(d)}
 			graphic.compute_pass(
 				self.compute,
@@ -424,7 +432,6 @@ _gpu_tree_build :: proc(
 		}
 	}
 
-	// Publish the order the traversal binds, whatever parity the last level wrote.
 	order_binds := [4]gfx.Bind {
 		{binding = 0, buffer = build.orders_device, offset = build.order_a_offset, size = build.order_bytes},
 		{binding = 1, buffer = build.orders_device, offset = build.order_b_offset, size = build.order_bytes},
@@ -442,7 +449,6 @@ _gpu_tree_build :: proc(
 		size_of(Tree_Build_Order_Push),
 	)
 
-	// Control readback (metrics + overflow flag).
 	graphic.compute_readback(self.compute, cmd, build.state_device, build.control_offset, build.state_host, 0, control_size)
 
 	value := graphic.compute_submit(self.compute, cmd)

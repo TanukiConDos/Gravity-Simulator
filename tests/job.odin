@@ -47,17 +47,6 @@ test_job_system_parallel_for :: proc(t: ^testing.T) {
 	testing.expect_value(t, sum, i64(10000 * 9999 / 2))
 }
 
-@(test)
-test_job_system_parallel_chunks :: proc(t: ^testing.T) {
-	js: found.Job_System
-	found.job_system_init(&js, 4)
-	defer found.job_system_destroy(&js)
-
-	sum: i64
-	found.job_system_parallel_chunks(&js, _range_add, &sum, 10000)
-	testing.expect_value(t, sum, i64(10000 * 9999 / 2))
-}
-
 @(private)
 _Nested_Ctx :: struct {
 	js: ^found.Job_System,
@@ -77,8 +66,6 @@ _nested_task :: proc(data: rawptr) {
 	found.job_system_parallel_for(ctx.js, _nested_count_one, &g_nested_count, 1000)
 }
 
-// A task that submits and waits for its own children must not deadlock: the
-// waiter helps run queued work while it waits.
 @(test)
 test_job_system_nested :: proc(t: ^testing.T) {
 	js: found.Job_System

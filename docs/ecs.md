@@ -15,7 +15,11 @@ archetype graph: storage is a struct-of-arrays column per component, indexed by
 - `World` owns the entity registry, the pools keyed by `typeid`, and the
   resources (singletons such as the solver state and the render snapshot).
   Access them with `world_pool(w, T)` / `world_resource(w, T)`; systems cache the
-  returned pointer instead of looking it up in a loop.
+  returned pointer instead of looking it up in a loop. `world_resource`
+  zero-initializes a singleton on first access and records an optional destroy
+  callback that receives the raw allocation (default: `free`); later calls return
+  the same pointer. `World.capacity == 0` means unlimited index growth until
+  `world_freeze`; only `world_reserve` sets a cap.
 - `world_set`/`world_remove` bump `world.revision` only on structural changes
   (component added/removed, spawn, despawn), never on value updates. Physics uses
   the revision to know when its octree is stale.
@@ -91,7 +95,10 @@ classDiagram
 `Pool` is indexed by `entity.index` for every component type, so the columns for
 one entity line up across all of its components without a lookup. `dense` holds
 the live indices (the iteration order) and `dense_pos` maps an index back to its
-slot for O(1) swap-removal.
+slot for O(1) swap-removal. Pool reservation pre-sizes `data`, `dense_pos` and
+`dense` to capacity and only grows, so `pool_set` never reallocates after reserve;
+pool mutation is package-private to `World`, the sole place that bumps revision
+or adds/removes components.
 
 ## Deferred structural changes
 
@@ -122,7 +129,10 @@ views safe to hold across a system and across the two threads:
 - `world_reserve(w, max_entities)` sizes the entity registry and every pool to
   the maximum number of live entities. Spawns reuse freed indices, so this bounds
   the index space for the whole run. Pools created after the call are sized
-  automatically.
+  automatically. It only grows, and is logged/ignored after freeze because
+  resizing would relocate columns systems are iterating. Registry arrays are
+  reserved up front but the logical length grows with spawns, so an entity index
+  is always `len(generations)`.
 - `world_freeze(w)` marks the registries read-only. After this point all pools and
   resources must already exist: `world_pool`/`world_resource` log an error and
   return `nil` for a new type (the typed accessors such as `physics_state` and
@@ -212,7 +222,7 @@ deterministic topological order — and stores each node's successors and
 dependency count:
 
 - `.CALLER` (default) systems are pinned to the phase thread. They are the safe
-  choice for anything that mutates structure, calls `parallel_for` or touches the
+  choice for anything that mutates structure, calls `job_system_parallel_for` or touches the
   renderer.
 - `.ANY` systems must declare `access = {reads, writes}` (component/resource
   `typeid`s); a `.ANY` system with no declaration is rejected at finalize, as is
@@ -223,7 +233,15 @@ Access declarations serialise across affinities: a `.CALLER` writer and an
 `.ANY` reader of the same `typeid` get a dependency edge, so they cannot run
 concurrently (the caller inline on the phase thread while the reader sits on the
 pool). `.CALLER` systems that declare nothing are unaffected, since an empty
-access never conflicts.
+access never conflicts. Declarations are caller-trusted and not verified against
+actual accesses. `scheduler_add` clones the caller's `after`/`access` slices
+(usually stack compound literals) so systems never retain dead-frame slices.
+
+`MAX_SYSTEMS` is 128 so per-run scratch arrays stay on the stack. `finalize` is
+idempotent and rejects duplicate names, unknown or cross-phase handles, cycles,
+and registries past the limit. While waiting, the phase runner helps run global
+job-pool tasks via `job_system_try_run_one` to avoid an OS wakeup round-trip (it
+takes only the job lock, never the phase mutex).
 
 The two phases as currently registered (edge = dependency; `.ANY` systems may be
 dispatched to the pool):
@@ -314,7 +332,7 @@ sequenceDiagram
 ```
 
 `foundation` exposes one help-first job pool shared by the physics solver
-(`parallel_for`) and the scheduler's ready `.ANY` systems. Workers and any thread
+(`job_system_parallel_for`) and the scheduler's ready `.ANY` systems. Workers and any thread
 blocked in `job_system_wait` pull from the same queue, so a job may submit
 children and wait for them without deadlocking. Only the owner phase may run
 `.ANY` systems; structural operations (`world_spawn`/`despawn`, `world_defer_*`,

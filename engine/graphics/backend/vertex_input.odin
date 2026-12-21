@@ -12,10 +12,6 @@ _Built_Vertex_Input :: struct {
 	attributes: [dynamic]vulkan.VertexInputAttributeDescription,
 }
 
-// _build_vertex_input pairs every configured vertex buffer with the vertex
-// shader's input locations. Bindings are filled in configuration order; each
-// struct's attribute fields consume the next locations in ascending order,
-// which keeps the layout tied to the shader instead of a hand-written list.
 @(private)
 _build_vertex_input :: proc(
 	cfg: Pipeline_Config,
@@ -117,9 +113,6 @@ _build_vertex_input :: proc(
 	return _Built_Vertex_Input{bindings = bindings, attributes = attributes}, true
 }
 
-// _format_from_type maps an Odin field type to the vertex attribute format the
-// shader must declare for it, so a field reorder or type change is caught at
-// pipeline build time.
 @(private)
 _format_from_type :: proc(info: ^runtime.Type_Info) -> (vulkan.Format, bool) {
 	base := runtime.type_info_base(info)

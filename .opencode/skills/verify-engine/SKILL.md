@@ -21,22 +21,28 @@ first — see the `shader-pipeline` skill.
 ```
 rg -n "vendor:vulkan" engine/graphics/front engine/graphics/shared   # must be empty
 rg -n '^import .*"engine:physics' engine/graphics/front             # must be empty
+rg -n '^import .*"engine:graphics/backend' -g '!engine/graphics/front/**' -g '!bench/**' -g '!tests/**' .  # must be empty
+rg -n '^import .*"vendor:vulkan' app main.odin                      # must be empty
 rg -n '^import .*"engine:graphics/backend' engine/physics engine/physics/gpu  # must be empty
 rg -n "vendor:vulkan" engine/physics engine/physics/gpu              # must be empty
 rg -n '^import .*"engine:(ecs|physics)' engine/graphics/backend      # must be empty
 rg -n "engine:graphics/front" engine/graphics/backend                # must be empty
 rg -n "package graphic" engine/graphics/backend                     # must be empty
+rg -n '^import .*"(engine:app|app|\.\./app)' engine                 # must be empty
 ```
 
 The front (`graphic`) never imports `vendor:vulkan` and never imports a physics
 package: it holds opaque handles (`Frame_Source_Handle`, `gfx.Stream_Handle`,
-`gfx.Compute`). `main` orchestrates: it owns the frame source
-(`frame_source.odin`) and registers it and the optional GPU producer with the
-front. `physics/gpu` records GPU work through the front's compute proxy
-(`graphic.compute_*`) and speaks only `gfx` handles, so physics never imports the
-backend or Vulkan. The backend (`vk`) imports no `ecs`/`physics` state and never
-imports the front. `shared` (`gfx`) is plain data and imports neither Vulkan nor
-ECS.
+`gfx.Compute`). It owns the window and backend lifecycle behind `graphic.Window`
+and `graphic.Renderer`, so only the front imports `engine:graphics/backend` in
+`app/` and `engine/` (`bench/` and `tests/` keep the headless backend exception).
+The top-level `app/` package orchestrates: it owns the frame source
+(`app/frame_source.odin`) and registers it and the optional GPU producer with the
+front; `main` only supplies the scene/setup. `physics/gpu` records GPU work
+through the front's compute proxy (`graphic.compute_*`) and speaks only `gfx`
+handles, so physics never imports the backend or Vulkan. The backend (`vk`)
+imports no `ecs`/`physics` state and never imports the front. `shared` (`gfx`) is
+plain data and imports neither Vulkan nor ECS.
 
 ## Engine invariants to respect
 
@@ -55,11 +61,13 @@ ECS.
   don't make a field mandatory by accident.
 - **Visibility**: the engine packages expose only handles and their
   lifecycle/draw procedures; everything else is `@(private)`.
-- **Layering**: `main` orchestrates (`main -> physics -> front -> backend`). It
-  owns the frame source and registers it plus the optional GPU producer with the
-  front. The front never imports a physics package or `vendor:vulkan`; the backend
-  imports no `ecs`/`physics` and never imports the front; physics imports neither
-  the backend nor `vendor:vulkan` (it calls `graphic.compute_*`).
+- **Layering**: the top-level `app/` package orchestrates
+  (`app -> physics -> front -> backend`); `main` only supplies the scene/setup.
+  `app/` owns the frame source and registers it plus the optional GPU producer
+  with the front. Only `engine/graphics/front` imports the backend in `app/` and
+  `engine/`; the front never imports a physics package or `vendor:vulkan`; the
+  backend imports no `ecs`/`physics` and never imports the front; physics imports
+  neither the backend nor `vendor:vulkan` (it calls `graphic.compute_*`).
 
 ## Don't commit
 

@@ -5,8 +5,6 @@ import foundation "engine:foundation"
 import hot "engine:hot"
 import physics "engine:physics"
 
-// Context is the state the foundation loop hands back to the step/frame
-// callbacks. Pacing, timings and the exit flag live in `foundation.Loop`.
 @(private)
 Context :: struct {
 	world:     ^ecs.World,
@@ -14,9 +12,6 @@ Context :: struct {
 	game:      ^hot.Game,
 }
 
-// Runtime ordering: gameplay runs on the world's owner thread before the
-// physics systems, then deferred structural changes are applied, then the
-// renderer's static columns are refreshed after a spawn/despawn.
 @(private)
 physics_step :: proc(user: rawptr, dt: f32) -> bool {
 	ctx := cast(^Context)user
@@ -33,8 +28,6 @@ graphics_frame :: proc(user: rawptr, dt: f32) -> bool {
 	return ecs.scheduler_run(ctx.scheduler, .RENDER, ctx.world, dt)
 }
 
-// A hot-reloaded config has just been installed on the physics thread; push the
-// live-tunable fields into the solver state.
 @(private)
 config_applied :: proc(user: rawptr) {
 	ctx := cast(^Context)user

@@ -2,7 +2,7 @@
 
 Config selects one algorithm (`algorithm`) used by both collision detection and gravity solving (BRUTE_FORCE or OCTREE). The OctTree implements Barnes-Hut with center-of-mass approximation and stores entity indices, so it does not dangle when pools grow.
 
-`gravity_backend` selects who runs the gravity solve: `CPU` (the built-in solver) or `GPU` (a compute backend implemented in `engine/graphics/backend`, see `docs/gpu_physics.md`). With `BRUTE_FORCE` the GPU runs the tiled all-pairs kernel; with `OCTREE` it builds the tree on the GPU, walks it with the same collision fold and returns the contact pairs for the unchanged serial narrow phase. Physics still owns the rebuild decision and only falls back to the CPU builder when the GPU backend fails. Either way the backend owns the velocity update (`vel += acc * dt`), so physics integrates positions and resolves collisions for every backend. The hook is asynchronous: `physics.gravity` submits the solve, and the first consumer finishes it — collision for the octree fold, `physics.integrate` for the brute-force solve, which therefore overlaps the collision pass. A hook is only usable with **both** a `submit` and a `finish` callback: a half-specified hook is rejected before it submits, and a failed (or missing) finish uninstalls the hook — the CPU solver then runs for the current tick and the rest of the run. When it does, the CPU octree fallback rebuilds `state.tree` whenever it does not match the world (nil, different body count, or a different world revision), so it can never reuse a tree built for a different body set.
+`gravity_backend` selects who runs the gravity solve: `CPU` (the built-in solver) or `GPU` (a compute backend implemented in `engine/graphics/backend`, see `docs/gpu_physics.md`). With `BRUTE_FORCE` the GPU runs the tiled all-pairs kernel; with `OCTREE` it builds the tree on the GPU, walks it with the same collision fold and returns the contact pairs for the unchanged serial narrow phase. Physics still owns the rebuild decision and only falls back to the CPU builder when the GPU backend fails. Either way the backend owns the velocity update (`vel += acc * dt`), so physics integrates positions and resolves collisions for every backend. The hook is asynchronous: `physics.gravity` submits the solve, and the first consumer finishes it — collision for the octree fold, `physics.integrate` for the brute-force solve, which therefore overlaps the collision pass. A hook is only usable with **both** a `submit` and a `finish` callback: a half-specified hook is rejected before it submits, and a failed (or missing) finish uninstalls the hook — the CPU solver then runs for the current tick and the rest of the run. When it does, the CPU octree fallback rebuilds `state.tree` whenever it does not match the world (nil, different body count, or a different world revision), so it can never reuse a tree built for a different body set. The hook must be installed before the world is frozen (the physics thread reads it without synchronisation). If a hooked brute-force solve fails at `finish` from `integrate`, the collision pass has already run, so the CPU fallback solves gravity from those post-collision positions; only device-failure paths reach it.
 
 Octree collision is **folded into the gravity traversal**: a node accepted by the opening angle is still descended into when its cell intersects the collision sphere (children marked `gravity_done` so the approximation is applied exactly once), so `theta` can never hide a contact and gravity results are bit-identical. The traversal appends the overlapping pairs, and the serial narrow phase then displaces each pair (resolution is order-dependent, so it cannot be parallelized without changing the result). Pairs are sorted before resolution so the outcome is deterministic regardless of scheduling.
 
@@ -10,11 +10,11 @@ Zero-mass bodies are skipped instead of dividing by zero (logged once): gravity 
 
 The physics thread runs a **fixed-timestep** loop: one `PHYSICS` phase every 1/60 s of real time, each advancing `(1/60) * time` sim-seconds. An accumulator paces the loop; if the solver cannot keep up, the accumulator caps at 16 pending steps (the sim slows down rather than taking huge, unstable timesteps).
 
-The octree gravity solver is split across `worker_threads` via `foundation.parallel_for`, which schedules one job per adaptive chunk on the shared help-first job pool (see `docs/benchmark.md`). The tree itself is read-only during solve, so per-body queries are embarrassingly parallel.
+The octree gravity solver is split across `worker_threads` via `foundation.job_system_parallel_for`, which schedules one job per adaptive chunk on the shared help-first job pool (see `docs/benchmark.md`). The tree itself is read-only during solve, so per-body queries are embarrassingly parallel.
 
 Hot-path traversal stacks (`_calc_force`, `_calc_force_collect`) skip zero-initialization; every slot is written before it is read. Zero-initializing them cost ~5–12% of the tick at 100k bodies with `theta >= 0.75` (measured with the fold enabled; without it the effect was larger). Every traversal stack is fixed at `TRAVERSAL_STACK_SIZE` (4096) entries; with `max_depth <= MAX_DEPTH_CAP` (48) and at most 8 children per node a depth-first walk can hold at most `(48 + 1) * 8 = 392` entries, so the bound has an order of magnitude of headroom (pinned by a compile-time `#assert` next to the constant). A full stack, or a full `octtree_collect_nearby` result buffer (the callers size it to the body count), is a hard error — logged once and asserted in debug — because dropping nodes or candidates would silently produce wrong forces or miss contacts.
 
-Each tick publishes body positions and selection flags into the `RenderSnapshot` resource; on the CPU backends the graphics thread reads that snapshot (a GPU backend instead hands the renderer the solver's device buffers, see `docs/gpu_physics.md`), never the simulation pools. The handoff is a triple buffer with atomic state per buffer (no mutex): the physics thread publishes the latest complete version and the graphics thread claims and releases it, skipping versions it does not need.
+Each tick publishes body positions and selection flags into the `RenderSnapshot` resource; on the CPU backends the graphics thread reads that snapshot (a GPU backend instead hands the renderer the solver's device buffers, see `docs/gpu_physics.md`), never the simulation pools. The handoff is a triple buffer with atomic state per buffer (no mutex): the physics thread publishes the latest complete version and the graphics thread claims and releases it, skipping versions it does not need. Resizing the snapshot is owner-thread only; growing it while a reader holds a buffer would free memory that reader is reading.
 
 ## Tick pipeline
 
@@ -81,7 +81,41 @@ flowchart TD
 ```
 
 The opening angle `theta` decides when a node is far enough to approximate by
-its center of mass: `(2 · half_size) / distance <= theta`.
+its center of mass: `(2 · half_size) / distance <= theta`. The collision query
+sphere is inflated by the tree's build-time maximum body radius (`max_radius`)
+so a theta-accepted node can never hide a contact; this is valid because radii
+stay immutable between rebuilds (any structural change forces one). The root
+cell's half-size is `max_extent / 2 + 1.0` (fallback `1e6`), and
+`typical_half = root_half / 2^median_leaf_depth` where the median leaf depth is
+object-weighted (the histogram counts bodies, not leaves).
+
+Numerical floors are shared by both solvers and the GPU kernels: octree applied
+acceleration clamps `r²` to `0.001`, the squared opening-angle test clamps `dist²`
+to `1e-10`, accepted nodes apply only when `mass > 0 && dist² > 1e-6`, contact
+overlap requires `dist² > 1e-6`, and brute force clamps `r²` to `1e-6`. The node
+arena bound is `count * 8 + 1024`; if the CPU builder exhausts it, that node
+becomes a leaf (the GPU build instead records overflow and falls back to the
+CPU). Invalid octree knobs (`max_depth <= 0`, `min_half <= 0`) mean "unspecified"
+and fall back to defaults `MAX_DEPTH_CAP` (48) and `1e-4` rather than depth 1 or
+zero.
+
+The octree partition caches each body's octant key alongside the permuted `order`
+list so the scatter pass reuses it instead of re-deriving octants from positions.
+Both arrays are swapped together and node ranges index `order`.
+
+Brute-force collision is parallelised as a broad phase plus an exact replay:
+chunks scan the serial `(ii, jj)` row tails in parallel and collect contacts, then
+the narrow phase replays the serial loop in exactly that order. Because resolving
+a pair moves both bodies, the replay rescans the two moved bodies after every
+displacement and queues newly overlapping pairs still ahead of the cursor (a
+min-heap plus a `tested` set keeps repeated candidates idempotent). Dense
+snapshots (contact list larger than the body count) fall back to the plain serial
+pass; the replay also caps rescans at half a serial pass worth of pair tests and
+restores saved pre-collision positions before falling back. Both paths produce
+bit-identical post-tick positions. The SIMD brute
+gravity solve transposes columns into SoA scratch once per tick, accumulates in a
+fixed lane order and processes the final partial vector with a scalar tail, so
+its result stays deterministic.
 
 ### Traversal with the collision fold
 
@@ -138,6 +172,11 @@ When `auto_adjust` is `true`, the physics system measures its own per-update cos
 
 - **`theta`** (cost-feedback): raised when over budget (cheaper traversal), lowered toward `theta_min` when under budget (more accurate). `theta`/`theta_max` bound it. The tree's traversal theta is refreshed every update, so changes take effect immediately.
 - **Rebuild interval** (motion/staleness-driven): the tree is rebuilt when the maximum object displacement since the last build exceeds `0.5 ×` the median leaf cell size. Fast-moving sims rebuild often; slow/static ones rarely. `tree_rebuild_interval` remains as an upper cap in sim-seconds. Keeping the tree fresh also keeps `theta` effective (aged trees degrade to ~constant traversal cost regardless of theta).
+
+`auto_adjust` only applies to `.OCTREE` (the brute-force solve has no opening angle
+or tree); enabling it clamps the initial `theta` into `[theta_min, theta_max]`,
+and adaptive staleness rebuilds are suppressed for the first
+`ADAPTIVE_MIN_REBUILD_UPDATES` (2) updates after a build.
 
 Convergence is smoothed (EMA α=0.1, 20-update warmup, 2-consecutive-out-of-band confirmations, ±15% deadband). If the target is unreachable (e.g. too many objects), the knobs pin at their bounds and the sim simply runs as fast as the hardware allows.
 

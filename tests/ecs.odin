@@ -21,8 +21,6 @@ Test_Probe :: struct {
 	value: int,
 }
 
-// A second singleton type for the freeze tests, so they do not share the
-// `g_probe_destroyed` counter with `test_ecs_resource` (tests run concurrently).
 @(private)
 Test_Singleton :: struct {
 	value: int,
@@ -83,8 +81,6 @@ test_ecs_components :: proc(t: ^testing.T) {
 	testing.expect(t, ecs.world_has(w, e, Test_Position), "removing one component keeps the other")
 }
 
-// Different components may be present on different entities; because pools are
-// indexed by entity index their columns stay aligned independent of each other.
 @(test)
 test_ecs_pool_alignment :: proc(t: ^testing.T) {
 	w := ecs.world_create()
@@ -174,8 +170,6 @@ _sys_b :: proc(w: ^ecs.World, dt: f32) -> bool {append(&g_scheduler_order, 'b');
 @(private)
 _sys_r :: proc(w: ^ecs.World, dt: f32) -> bool {append(&g_scheduler_order, 'r'); return true}
 
-// Separate log for the failure test: the runner executes tests concurrently, so
-// tests must not share mutable globals.
 @(private)
 g_fail_order: [dynamic]u8
 
@@ -227,8 +221,6 @@ test_ecs_scheduler_stops_on_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(g_fail_order[:]), "ax")
 }
 
-// A failure drops every system that has not started, including ones blocked on
-// the failed system; the phase must still complete and report the failure.
 @(private)
 g_chain_order: [dynamic]u8
 
@@ -266,8 +258,6 @@ _has_edge :: proc(s: ^ecs.Scheduler, from, to: ecs.System_Handle) -> bool {
 	return false
 }
 
-// The graph carries the explicit `after` edges plus access-conflict edges
-// between `.ANY` systems; it is the only ordering mechanism.
 @(test)
 test_ecs_scheduler_graph :: proc(t: ^testing.T) {
 	s := ecs.scheduler_create()
@@ -340,10 +330,6 @@ test_ecs_scheduler_access_conflict_serializes :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.schedule[.PHYSICS].deps[int(y)], 1)
 }
 
-// A `.CALLER` writer and an `.ANY` reader of the same component conflicted in
-// the old graph only when both sides were `.ANY`, so the pair could run
-// concurrently (the caller inline, the reader on the pool). The forward edge
-// must be added for every affinity mix.
 @(test)
 test_ecs_scheduler_caller_any_conflict_edge :: proc(t: ^testing.T) {
 	s := ecs.scheduler_create()
@@ -355,7 +341,6 @@ test_ecs_scheduler_caller_any_conflict_edge :: proc(t: ^testing.T) {
 		.PHYSICS,
 		_sys_serial_caller,
 		access = ecs.System_Access{writes = {typeid_of(Test_Position)}},
-		// affinity defaults to .CALLER
 	)
 	r := ecs.scheduler_add(
 		s,
@@ -378,8 +363,6 @@ g_serial_overlap: i32
 @(private)
 g_serial_runs: i32
 
-// Widen the critical section so a missing edge would show up as an overlap;
-// reading an atomic keeps the loop from being optimised away.
 @(private)
 _serial_spin :: proc() {
 	for _ in 0 ..< 200_000 {_ = sync.atomic_load(&g_serial_active)}
@@ -412,11 +395,6 @@ _sys_serial_any :: proc(w: ^ecs.World, dt: f32) -> bool {
 	return true
 }
 
-// Runtime counterpart to the edge test: run a conflicting `.CALLER`/`.ANY` pair
-// and assert they never share their critical section. The `.ANY` side is
-// registered first so, without the edge, it is submitted to the pool before the
-// `.CALLER` side runs inline — which is the race. A debug build keeps `.ANY` on
-// the phase thread, so the edge assertion is what has teeth there.
 @(test)
 test_ecs_scheduler_caller_any_never_overlap :: proc(t: ^testing.T) {
 	js: found.Job_System
@@ -466,9 +444,6 @@ _sys_stall :: proc(w: ^ecs.World, dt: f32) -> bool {
 	return true
 }
 
-// A graph that can never make progress must fail the phase. Finalize rejects
-// cycles, so the stall path is defensive; force it by handing the only system a
-// dependency nothing can ever satisfy.
 @(test)
 test_ecs_scheduler_stall_fails :: proc(t: ^testing.T) {
 	w := ecs.world_create()
@@ -561,7 +536,6 @@ _sys_par_b :: proc(w: ^ecs.World, dt: f32) -> bool {
 	return true
 }
 
-// Two disjoint ANY systems have no edge between them and both run.
 @(test)
 test_ecs_scheduler_parallel_nodes_run :: proc(t: ^testing.T) {
 	js: found.Job_System
@@ -609,8 +583,6 @@ _sys_graph_c :: proc(w: ^ecs.World, dt: f32) -> bool {append(&g_graph_order, 'c'
 @(private)
 _sys_graph_d :: proc(w: ^ecs.World, dt: f32) -> bool {append(&g_graph_order, 'd'); return true}
 
-// Ready systems start in dependency order and nothing runs before its
-// predecessors; the chain a -> {b, c} -> d is deterministic.
 @(test)
 test_ecs_scheduler_readiness_order :: proc(t: ^testing.T) {
 	w := ecs.world_create()
@@ -667,8 +639,6 @@ test_ecs_deferred_changes :: proc(t: ^testing.T) {
 	ecs.world_set(w, b, Test_Position{2, 0, 0})
 	ecs.world_set(w, b, Test_Velocity{3, 0, 0})
 
-	// Queued changes are invisible until the flush, which is what lets a system
-	// add/remove components while iterating a view.
 	ecs.world_defer_set(w, a, Test_Velocity{4, 0, 0})
 	ecs.world_defer_remove(w, b, Test_Velocity)
 	testing.expect(t, !ecs.world_has(w, a, Test_Velocity), "deferred set is not applied yet")
@@ -696,15 +666,11 @@ test_ecs_reserve_freeze :: proc(t: ^testing.T) {
 	testing.expect(t, c == ecs.ENTITY_NONE, "spawning past capacity after freeze fails")
 	testing.expect(t, ecs.world_is_alive(w, a) && ecs.world_is_alive(w, b))
 
-	// Within the reserved capacity the columns are already there and usable.
 	ecs.world_set(w, b, Test_Position{2, 0, 0})
 	testing.expect_value(t, ecs.world_get(w, b, Test_Position).x, f32(2))
 	testing.expect(t, ecs.world_validate(w))
 }
 
-// After freeze the registries are read-only: requesting a pool for a component
-// that was not registered during setup must yield nil rather than allocating a
-// pool that could race the other thread. Callers assert on the nil.
 @(test)
 test_ecs_pool_after_freeze_returns_nil :: proc(t: ^testing.T) {
 	w := ecs.world_create()
@@ -720,7 +686,6 @@ test_ecs_pool_after_freeze_returns_nil :: proc(t: ^testing.T) {
 	context.logger = prev
 	testing.expect(t, missing == nil, "new pool after freeze must be nil")
 
-	// A registered pool is still reachable (the frozen path only affects new ones).
 	testing.expect(t, ecs.world_pool(w, Test_Position) != nil)
 }
 
@@ -746,7 +711,6 @@ test_ecs_generation_retires_slot :: proc(t: ^testing.T) {
 	defer ecs.world_destroy(w)
 
 	a := ecs.world_spawn(w)
-	// Simulate a slot that has been recycled to the end of its generation range.
 	w.generations[a.index] = ecs.MAX_U32
 	stale := ecs.Entity{index = a.index, generation = ecs.MAX_U32}
 	ecs.world_despawn(w, stale)

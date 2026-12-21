@@ -5,41 +5,20 @@ import "core:log"
 import "core:slice"
 import "core:sync"
 
-// Systems are plain procedures grouped by phase. The engine runs the PHYSICS
-// phase on the physics thread and the RENDER phase on the graphics thread. A
-// system returns false to abort the phase (a fatal error); the scheduler then
-// stops dispatching and reports it to its caller.
-//
-// Within a phase execution is driven by a dependency graph resolved in
-// `scheduler_finalize`: each system may declare which systems it must run after,
-// and systems that touch the same components are serialised automatically. A
-// system becomes ready when all of its predecessors have finished; ready
-// `.CALLER` systems run on the phase thread and ready `.ANY` systems are
-// dispatched to the job pool.
 Phase :: enum {
 	PHYSICS,
 	RENDER,
 }
 
-// Stable identity of a registered system, returned by `scheduler_add`. Handles
-// only exist for already-registered systems, so a dependency edge always points
-// backwards and the graph cannot contain a cycle by construction.
 System_Handle :: distinct u32
 
 INVALID_SYSTEM :: System_Handle(0xFFFFFFFF)
 
-// Where a ready system runs. `.CALLER` (default) is pinned to the phase thread
-// and is the safe choice for anything that mutates structure, calls
-// `parallel_for` or touches the renderer. `.ANY` may be dispatched to the job
-// pool once its dependencies are done.
 Affinity :: enum {
 	CALLER,
 	ANY,
 }
 
-// Declared data access. It is used to serialise systems that touch the same
-// components (writer vs anything) by adding edges to the execution graph,
-// regardless of affinity. Callers are trusted to keep the declaration truthful.
 System_Access :: struct {
 	reads:  []typeid,
 	writes: []typeid,
@@ -54,14 +33,8 @@ System :: struct {
 	affinity: Affinity,
 }
 
-// Upper bound on registered systems: the executor keeps small per-run scratch
-// arrays on the stack.
 MAX_SYSTEMS :: 128
 
-// Per-phase execution graph and its run scratch. `successors[i]` lists the
-// systems that must wait for `i`, `deps[i]` is how many predecessors `i` has.
-// The scratch (`deps_left`, `ready`, ...) is reset at the start of every
-// `scheduler_run`; a phase has exactly one runner thread.
 Phase_Schedule :: struct {
 	order:      [dynamic]System_Handle,
 	successors: [dynamic][dynamic]System_Handle,
@@ -128,8 +101,6 @@ scheduler_add :: proc(
 		access   = access,
 		affinity = affinity,
 	}
-	// The caller's `after`/`access` slices are usually compound literals on its
-	// stack; copy them so the system does not point at a dead frame.
 	for a in after {append(&sys.after, a)}
 	sys.access.reads = slice.clone(access.reads)
 	sys.access.writes = slice.clone(access.writes)
@@ -138,10 +109,6 @@ scheduler_add :: proc(
 	return h
 }
 
-// Resolves the execution graph for every phase. Validates names and handles and
-// returns false (and logs) on a duplicate name, an unknown handle, a handle from
-// another phase, an `.ANY` system with no declared access, or `.ANY` outside the
-// owner phase. Idempotent.
 scheduler_finalize :: proc(s: ^Scheduler) -> bool {
 	if s.finalized {return true}
 	ok := true
@@ -178,8 +145,6 @@ scheduler_finalize :: proc(s: ^Scheduler) -> bool {
 		}
 		if sys.affinity == .ANY {
 			if len(sys.access.reads) == 0 && len(sys.access.writes) == 0 {
-				// Dynamic dispatch relies on the declared access to serialise
-				// conflicting systems; an empty declaration is unsafe.
 				log.errorf(
 					"[ECS] scheduler: .ANY system %q declares no access",
 					sys.name,
@@ -187,9 +152,6 @@ scheduler_finalize :: proc(s: ^Scheduler) -> bool {
 				ok = false
 			}
 			if sys.phase != .PHYSICS {
-				// The pool is shared across phases; only the world's owner phase
-				// may run systems concurrently. A non-owner `.ANY` system would
-				// race with the physics thread.
 				log.errorf(
 					"[ECS] scheduler: %q is .ANY outside the owner phase (PHYSICS-only)",
 					sys.name,
@@ -208,10 +170,6 @@ scheduler_finalize :: proc(s: ^Scheduler) -> bool {
 	return ok
 }
 
-// Builds one phase's graph: explicit `after` edges plus access-conflict edges
-// between every conflicting pair regardless of affinity, then a deterministic
-// topological order. Conflict edges are added forward along that order, so it
-// stays acyclic and the relative order of conflicting systems is deterministic.
 @(private)
 _build_schedule :: proc(s: ^Scheduler, phase: Phase) -> bool {
 	n := len(s.systems)
@@ -225,7 +183,6 @@ _build_schedule :: proc(s: ^Scheduler, phase: Phase) -> bool {
 		if s.systems[i].phase == phase {append(&indices, i)}
 	}
 
-	// Explicit dependency edges.
 	for i in indices {
 		for a in s.systems[i].after {
 			if int(a) >= n {continue}
@@ -233,7 +190,6 @@ _build_schedule :: proc(s: ^Scheduler, phase: Phase) -> bool {
 		}
 	}
 
-	// Deterministic topological order (ties break by registration order).
 	indeg := make([]int, n)
 	defer delete(indeg)
 	for i in 0 ..< n {
@@ -264,12 +220,6 @@ _build_schedule :: proc(s: ^Scheduler, phase: Phase) -> bool {
 		}
 	}
 
-	// Access-conflict edges, pointing forward in `order`. Every conflicting pair
-	// is serialised regardless of affinity: a ready `.CALLER` system runs inline
-	// while `.ANY` jobs run on the pool, so without this edge a conflicting
-	// `.CALLER`/`.ANY` pair could execute concurrently. `_conflicts` returns
-	// false for empty accesses, so `.CALLER` systems that declare nothing are
-	// unaffected.
 	for ii in 0 ..< len(order) {
 		for jj in ii + 1 ..< len(order) {
 			a := &s.systems[order[ii]]
@@ -280,7 +230,6 @@ _build_schedule :: proc(s: ^Scheduler, phase: Phase) -> bool {
 		}
 	}
 
-	// Final dependency counts and run scratch.
 	clear(&sch.order)
 	for h in order {append(&sch.order, System_Handle(h))}
 	delete(sch.deps)
@@ -318,13 +267,6 @@ _log_schedule :: proc(s: ^Scheduler) {
 	}
 }
 
-// Runs one phase to completion and returns false if any system failed.
-//
-// The call drives one runner (the phase thread): it takes the currently ready
-// systems, runs `.CALLER` ones inline and submits `.ANY` ones to the pool, then
-// sleeps until a completion makes more work ready. A completion decrements its
-// successors and re-seeds the ready set. Deferred structural changes are not
-// applied here: the owner thread flushes explicitly.
 scheduler_run :: proc(s: ^Scheduler, phase: Phase, w: ^World, dt: f32) -> bool {
 	if !s.finalized {
 		if !scheduler_finalize(s) {return false}
@@ -359,9 +301,6 @@ scheduler_run :: proc(s: ^Scheduler, phase: Phase, w: ^World, dt: f32) -> bool {
 		sync.mutex_unlock(&exec.mutex)
 
 		if count == 0 {
-			// Help the pool while waiting so the phase does not lose a wakeup
-			// round-trip to the OS. `try_run_one` takes the job lock, never
-			// `exec.mutex`, so it is safe here.
 			if s.jobs != nil && found.job_system_try_run_one(s.jobs) {
 				continue
 			}
@@ -375,9 +314,6 @@ scheduler_run :: proc(s: ^Scheduler, phase: Phase, w: ^World, dt: f32) -> bool {
 				continue
 			}
 			if exec.to_run > 0 && exec.in_flight <= 0 {
-				// No runnable work and nothing in flight: the graph stalled. Mark
-				// the phase failed so an incomplete phase is never reported as
-				// success.
 				log.errorf("[ECS] scheduler: stalled with %d systems left", exec.to_run)
 				exec.failed = true
 				sync.mutex_unlock(&exec.mutex)
@@ -398,7 +334,6 @@ scheduler_run :: proc(s: ^Scheduler, phase: Phase, w: ^World, dt: f32) -> bool {
 			}
 			sync.mutex_unlock(&exec.mutex)
 			if failed {
-				// Already dropping the rest of the phase; nothing to release.
 				continue
 			}
 			sys := &s.systems[h]
@@ -446,9 +381,6 @@ _run_node_job :: proc(data: rawptr) {
 	_node_complete(task.s, task.exec, task.handle, ok)
 }
 
-// Marks one dispatched node finished: when it succeeded, release its successors;
-// otherwise set the phase's failed flag and drop all work that has not started.
-// Always wakes the runner.
 @(private)
 _node_complete :: proc(
 	s: ^Scheduler,

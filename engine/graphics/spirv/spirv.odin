@@ -1,9 +1,3 @@
-// Minimal SPIR-V reflection.
-//
-// Parses just enough of a SPIR-V binary to describe the programmable interface
-// of a shader: entry point, stage inputs/outputs, descriptor bindings and push
-// constants. It makes no Vulkan calls; vendor:vulkan is used only for its enums
-// so the result can be consumed directly by the renderer.
 package spirv
 
 import "base:runtime"
@@ -15,10 +9,6 @@ import "vendor:vulkan"
 
 MAGIC :: 0x07230203
 
-// -----------------------------------------------------------------------------
-// Public result
-// -----------------------------------------------------------------------------
-
 Stage :: enum u8 {
 	Unknown,
 	Vertex,
@@ -29,9 +19,6 @@ Stage :: enum u8 {
 	Compute,
 }
 
-// A stage input/output interface variable. `format` is derived from its SPIR-V
-// type; `supported` is false when the type has no vertex attribute equivalent
-// (e.g. a matrix or a 64-bit scalar).
 Input :: struct {
 	name:      string,
 	location:  u32,
@@ -41,7 +28,6 @@ Input :: struct {
 	supported: bool,
 }
 
-// A shader resource. `array_count` is 0 for runtime (unsized) arrays.
 Descriptor :: struct {
 	name:        string,
 	set:         u32,
@@ -65,8 +51,6 @@ Reflection :: struct {
 	outputs:        []Input,
 	descriptors:    []Descriptor,
 	push_constants: []Push_Constant,
-	// Workgroup size from the entry point's LocalSize/LocalSizeId execution mode.
-	// Zero when the shader does not declare one (all graphics stages).
 	local_size: [3]u32,
 
 	allocator: mem.Allocator,
@@ -85,8 +69,6 @@ stage_flag :: proc(stage: Stage) -> vulkan.ShaderStageFlag {
 	return .VERTEX
 }
 
-// reflect parses `code` into a Reflection allocated with the supplied allocator.
-// Release it with reflection_destroy.
 reflect_with_allocator :: proc(code: []byte, allocator: mem.Allocator) -> (result: Reflection, ok: bool) {
 	if len(code) < 5 * 4 || len(code) % 4 != 0 {
 		log.errorf("[SPIRV] Invalid module size (%d bytes)", len(code))
@@ -142,8 +124,6 @@ _free_io :: proc(items: []Input, allocator: mem.Allocator) {
 	delete(items, allocator)
 }
 
-// _compact copies a dynamic array into an exact-size slice so the reflection
-// can free it later with the right size, then releases the scratch array.
 @(private)
 _compact :: proc(items: ^[dynamic]$T, allocator: mem.Allocator) -> []T {
 	result := make([]T, len(items^), allocator)
@@ -151,10 +131,6 @@ _compact :: proc(items: ^[dynamic]$T, allocator: mem.Allocator) -> []T {
 	delete(items^)
 	return result
 }
-
-// -----------------------------------------------------------------------------
-// Parser state
-// -----------------------------------------------------------------------------
 
 @(private)
 _Type_Kind :: enum u8 {
@@ -211,8 +187,6 @@ _Entry :: struct {
 	name:  string,
 }
 
-// OpExecutionMode/OpExecutionModeId payload. Literals are kept raw; LocalSizeId
-// arguments are constant IDs and are resolved when the reflection is built.
 @(private)
 _Execution_Mode :: struct {
 	entry: u32,
@@ -252,10 +226,6 @@ _parser_destroy :: proc(self: ^_Parser) {
 	delete(self.entries)
 	delete(self.execution_modes)
 }
-
-// -----------------------------------------------------------------------------
-// SPIR-V opcodes, decorations, storage classes and execution models
-// -----------------------------------------------------------------------------
 
 @(private) OP_ENTRY_POINT        :: u16(15)
 @(private) OP_EXECUTION_MODE     :: u16(16)
@@ -304,10 +274,6 @@ _parser_destroy :: proc(self: ^_Parser) {
 @(private) EXECUTION_MODE_LOCAL_SIZE    :: u32(17)
 @(private) EXECUTION_MODE_LOCAL_SIZE_ID :: u32(38)
 
-// -----------------------------------------------------------------------------
-// Instruction decoding
-// -----------------------------------------------------------------------------
-
 @(private)
 _parse_instruction :: proc(p: ^_Parser, opcode: u16, ops: []u32) -> bool {
 	switch opcode {
@@ -329,7 +295,6 @@ _parse_instruction :: proc(p: ^_Parser, opcode: u16, ops: []u32) -> bool {
 		p.names[ops[0]] = name
 
 	case OP_MEMBER_NAME:
-		// Member names are only used for diagnostics; ignore them.
 
 	case OP_DECORATE:
 		if len(ops) < 2 {return false}
@@ -415,13 +380,10 @@ _parse_instruction :: proc(p: ^_Parser, opcode: u16, ops: []u32) -> bool {
 		append(&p.variables, _Variable{type = ops[0], id = ops[1], storage = ops[2]})
 
 	case:
-		// Instructions the reflection does not need are skipped verbatim.
 	}
 	return true
 }
 
-// _read_string decodes a null-terminated SPIR-V literal string starting at the
-// first word of `ops`, returning the string and how many words it spans.
 @(private)
 _read_string :: proc(ops: []u32, allocator: mem.Allocator) -> (str: string, words: int) {
 	if len(ops) == 0 {return "", 0}
@@ -444,10 +406,6 @@ _read_string :: proc(ops: []u32, allocator: mem.Allocator) -> (str: string, word
 	}
 	return strings.clone(string(bytes[:]), allocator), words
 }
-
-// -----------------------------------------------------------------------------
-// Decoration and type helpers
-// -----------------------------------------------------------------------------
 
 @(private)
 _has_decoration :: proc(p: ^_Parser, id, kind, member: u32, is_member: bool) -> bool {
@@ -496,8 +454,6 @@ _input_less :: proc(a, b: Input) -> bool {
 	return a.component < b.component
 }
 
-// _resolve_format maps a SPIR-V type to the vertex attribute format it
-// describes. Matrices, arrays and unusual widths report `false`.
 @(private)
 _resolve_format :: proc(p: ^_Parser, id: u32) -> (vulkan.Format, bool) {
 	t, ok := p.types[id]
@@ -520,8 +476,6 @@ _resolve_format :: proc(p: ^_Parser, id: u32) -> (vulkan.Format, bool) {
 	return .UNDEFINED, false
 }
 
-// format_of_float maps a float vector of `components` lanes and `width` bits to
-// its Vulkan attribute format. Shared with the CPU-side layout validation.
 format_of_float :: proc(components: u8, width: u16) -> (vulkan.Format, bool) {
 	switch width {
 	case 16:
@@ -549,8 +503,6 @@ format_of_float :: proc(components: u8, width: u16) -> (vulkan.Format, bool) {
 	return .UNDEFINED, false
 }
 
-// format_of_int maps an integer vector of `components` lanes and `width` bits to
-// its Vulkan attribute format. Shared with the CPU-side layout validation.
 format_of_int :: proc(components: u8, width: u16, signed: bool) -> (vulkan.Format, bool) {
 	if signed {
 		switch width {
@@ -651,8 +603,6 @@ _descriptor_type :: proc(p: ^_Parser, base: u32, storage: u32) -> (vulkan.Descri
 	return .UNIFORM_BUFFER, false
 }
 
-// _type_size approximates the std430 size of a type. Only used to report push
-// constant block sizes; member offsets take precedence when present.
 @(private)
 _type_size :: proc(p: ^_Parser, id: u32) -> u32 {
 	t, ok := p.types[id]
@@ -689,10 +639,6 @@ _struct_range :: proc(p: ^_Parser, id: u32) -> (offset: u32, size: u32) {
 	}
 	return offset, size
 }
-
-// -----------------------------------------------------------------------------
-// Result building
-// -----------------------------------------------------------------------------
 
 @(private)
 _build :: proc(p: ^_Parser, allocator: mem.Allocator) -> Reflection {
@@ -786,8 +732,6 @@ _build :: proc(p: ^_Parser, allocator: mem.Allocator) -> Reflection {
 	}
 }
 
-// _entry_local_size resolves the workgroup size declared for `entry`. Literal
-// LocalSize operands are used directly; LocalSizeId operands are constant IDs.
 @(private)
 _entry_local_size :: proc(p: ^_Parser, entry: u32) -> [3]u32 {
 	for e in p.execution_modes {

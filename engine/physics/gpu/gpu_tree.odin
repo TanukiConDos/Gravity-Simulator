@@ -6,40 +6,18 @@ import physics "engine:physics"
 import ecs "engine:ecs"
 import "core:log"
 
-// GPU Barnes-Hut backend: the tree is built on the GPU (`tree_build.comp`, see
-// `gpu_tree_build.odin`) and traversed by `physics_tree.comp`. Both stages
-// reproduce the CPU builder/traversal's structure, so the physics matches the
-// CPU path up to f32 rounding.
-//
-// The buffers are pool-indexed: entity indices address the body columns, taking
-// the same shape the CPU traversal sees. The dispatch walks the tree's own
-// permuted body list (`order`), so invocation `k` solves `order[k]`: neighbours
-// in a warp sit in nearby leaves and the divergent traversal reuses cache lines.
-// Leaf ranges resolve through the same array. Contacts come back in
-// entity-index space, exactly like `_calc_force_collect` appends them, so the
-// CPU sort and resolve path is unchanged. The kernel applies `vel += acc * dt`
-// in place, so the backend owns velocity integration.
-//
-// The body columns are uploaded every tick; the tree only changes when physics
-// rebuilds it. `_gpu_tree_submit` dispatches without waiting; `_gpu_tree_finish`
-// waits, scatters the velocities and appends the contacts (collision needs them
-// before the narrow phase).
-
-// Manifest job name (`engine/graphics/shader/manifest.odin`).
 @(private)
 GPU_TREE_SHADER :: "physics_tree"
 
-// Must match the tree shader's local_size_x; used only to size the dispatch.
+// Must match physics_tree.comp local_size_x.
 @(private)
 GPU_TREE_WORKGROUP :: 128
 
-// Must match the shader's binding order: nodes, order, bodies, radii, velocities,
-// contacts.
+// Must match physics_tree.comp binding order.
 @(private)
 GPU_TREE_BINDINGS :: []u32 {0, 1, 2, 3, 4, 5}
 
-// Node layout must match the build and traversal shaders' std430 `Node`: 16-byte
-// vectors followed by scalars, 80 bytes per node.
+// Must match std430 `Node` in tree_build.comp and physics_tree.comp (80 bytes).
 @(private)
 Tree_Node :: struct {
 	center:      [3]f32,
@@ -56,7 +34,6 @@ Tree_Node :: struct {
 @(private)
 Gpu_Contact_Pair :: [2]u32
 
-// uint count + three padding u32s, so the pairs start 8-byte aligned.
 @(private)
 GPU_CONTACT_HEADER_SIZE :: 16
 
@@ -69,7 +46,6 @@ Gpu_Tree_Push :: struct {
 	dt:            f32,
 }
 
-// Tree_Leaf is one leaf of the built tree as `gpu_tree_dump` reads it back.
 Tree_Leaf :: struct {
 	depth:     int,
 	center:    [3]f32,
@@ -85,22 +61,13 @@ Gpu_Tree :: struct {
 	contacts_host:   gfx.Buffer,
 	node_capacity:   int,
 	pair_capacity:   int,
-	// Highest pair count already warned about this reserve. The list is bounded
-	// by `pair_capacity`; warning on each new high-water in the upper half makes
-	// the cliff visible without spamming the log every tick.
 	pair_warn_level: int,
-	// Metrics of the last successful build and the live body count it covers.
 	info:            physics.Tree_Info,
 	live_count:      int,
 	valid:           bool,
 	build:           Gpu_Tree_Build,
 }
 
-// _gpu_tree_reserve sizes the tree buffers from the body capacity. The node
-// capacity matches the CPU arena bound (`count * 8 + 1024`), so any tree physics
-// can build over that many bodies fits. The contact list is a fixed
-// `max(count * 16 + 1024, 1024)` pairs; a dense cluster can outgrow it, which
-// `_gpu_tree_finish` turns into a CPU fallback rather than a partial resolve.
 @(private)
 _gpu_tree_reserve :: proc(self: ^Gpu_Gravity, capacity: int) -> bool {
 	node_capacity := capacity * 8 + 1024
@@ -151,10 +118,6 @@ _gpu_tree_release :: proc(self: ^Gpu_Gravity) {
 	self.tree.valid = false
 }
 
-// _gpu_tree_pack_bodies writes the pool-indexed body columns (position, mass,
-// velocity, radius, selection) plus the live list that maps the render slots to
-// entities. Slot indices are entity indices; the traversal dispatch list is the
-// tree's own `order`, built on the GPU.
 @(private)
 _gpu_tree_pack_bodies :: proc(self: ^Gpu_Gravity, w: ^ecs.World, bodies: []u32) {
 	view := physics.body_view(w)
@@ -176,9 +139,6 @@ _gpu_tree_pack_bodies :: proc(self: ^Gpu_Gravity, w: ^ecs.World, bodies: []u32) 
 	}
 }
 
-// _gpu_tree_submit uploads the body columns and dispatches the traversal. It
-// returns without waiting; the results stay in the device buffers until
-// `_gpu_tree_finish`.
 @(private)
 _gpu_tree_submit :: proc(self: ^Gpu_Gravity, w: ^ecs.World, bodies: []u32, seconds: f64) -> bool {
 	tree := &self.tree
@@ -194,7 +154,6 @@ _gpu_tree_submit :: proc(self: ^Gpu_Gravity, w: ^ecs.World, bodies: []u32, secon
 		return false
 	}
 
-	// The largest entity index the tree can reference this tick bounds the copy.
 	max_entity: u32
 	for entity in bodies {
 		if entity > max_entity {max_entity = entity}
@@ -213,17 +172,12 @@ _gpu_tree_submit :: proc(self: ^Gpu_Gravity, w: ^ecs.World, bodies: []u32, secon
 
 	cmd := graphic.compute_begin(self.compute)
 
-	// Reset the contact counter for this dispatch.
 	graphic.compute_zero(self.compute, cmd, tree.contacts_device, 0, GPU_CONTACT_HEADER_SIZE)
 
 	body_bytes := u64(copy_entries * size_of(Gpu_Body_Record))
 	velocity_bytes := u64(copy_entries * size_of(Gpu_Velocity_Record))
 	pool_bytes := u64(copy_entries * size_of(u32))
 	live_bytes := u64(count * size_of(u32))
-	// Acquire a set for the render view; when none is free, still run the solve
-	// against the backend's working copy (the tree build's) and skip the render
-	// view this tick rather than block. The traversal reads the set the renderer
-	// will read, so its upload lives in the same submission.
 	set_index := _render_set_acquire(self)
 	solve_bodies: gfx.Buffer
 	solve_radii: gfx.Buffer
@@ -235,13 +189,20 @@ _gpu_tree_submit :: proc(self: ^Gpu_Gravity, w: ^ecs.World, bodies: []u32, secon
 		solve_bodies = self.bodies_device
 		solve_radii = self.radii_device
 	}
-	_gpu_upload(self, cmd, self.bodies_host, solve_bodies, body_bytes)
-	_gpu_upload(self, cmd, self.velocities_host, self.velocities_device, velocity_bytes, write = true)
-	_gpu_upload(self, cmd, self.radii_host, solve_radii, pool_bytes)
+	graphic.compute_upload(self.compute, cmd, self.bodies_host, solve_bodies, body_bytes)
+	graphic.compute_upload(
+		self.compute,
+		cmd,
+		self.velocities_host,
+		self.velocities_device,
+		velocity_bytes,
+		write = true,
+	)
+	graphic.compute_upload(self.compute, cmd, self.radii_host, solve_radii, pool_bytes)
 	if set_index >= 0 {
 		set := &self.render_sets[set_index]
-		_gpu_upload(self, cmd, self.selected_host, set.selected_device, pool_bytes)
-		_gpu_upload(self, cmd, self.live_host, set.live_device, live_bytes)
+		graphic.compute_upload(self.compute, cmd, self.selected_host, set.selected_device, pool_bytes)
+		graphic.compute_upload(self.compute, cmd, self.live_host, set.live_device, live_bytes)
 	}
 
 	push := Gpu_Tree_Push {
@@ -270,10 +231,6 @@ _gpu_tree_submit :: proc(self: ^Gpu_Gravity, w: ^ecs.World, bodies: []u32, secon
 		size_of(Gpu_Tree_Push),
 	)
 	graphic.compute_readback(self.compute, cmd, self.velocities_device, 0, self.velocities_host, 0, velocity_bytes)
-	// Only the contact count; `_gpu_tree_finish` copies the pairs themselves
-	// when there are any. Copying the pre-allocated region here would move
-	// `pair_capacity * 8` bytes every solve (≈13 MB at 100k bodies) for a list
-	// that is usually empty.
 	graphic.compute_readback(self.compute, cmd, tree.contacts_device, 0, tree.contacts_host, 0, GPU_CONTACT_HEADER_SIZE)
 
 	self.pending_value = graphic.compute_submit(self.compute, cmd)
@@ -284,11 +241,6 @@ _gpu_tree_submit :: proc(self: ^Gpu_Gravity, w: ^ecs.World, bodies: []u32, secon
 	return true
 }
 
-// _gpu_tree_read_pairs copies `count` contact pairs out of the device buffer.
-// Runs as a second, tiny submission only when the solve produced contacts; the
-// first submission copied the count. The device buffer still holds the pairs
-// (its submission completed before this one was recorded), so the copy is
-// fresh data.
 @(private)
 _gpu_tree_read_pairs :: proc(self: ^Gpu_Gravity, count: int) -> bool {
 	bytes := u64(GPU_CONTACT_HEADER_SIZE + count * size_of(Gpu_Contact_Pair))
@@ -299,11 +251,6 @@ _gpu_tree_read_pairs :: proc(self: ^Gpu_Gravity, count: int) -> bool {
 	return true
 }
 
-// _gpu_tree_finish waits for the dispatch and applies its results. The contact
-// list is a fixed capacity: above half of it a warning names the count and the
-// slot budget, and past it the solve fails before the pools are touched, so the
-// caller can re-run the CPU tree. Scattering the GPU velocities first would
-// double-apply the gravity update when the CPU solve writes them again.
 @(private)
 _gpu_tree_finish :: proc(
 	self: ^Gpu_Gravity,
@@ -322,8 +269,6 @@ _gpu_tree_finish :: proc(
 		)
 		return false
 	}
-	// Warn as the list climbs into the upper half, once per new high-water, so a
-	// dense cluster shows the cliff before it is hit without logging every tick.
 	if captured * 2 > capacity && captured > self.tree.pair_warn_level {
 		self.tree.pair_warn_level = captured
 		log.warnf(
@@ -351,11 +296,6 @@ _gpu_tree_finish :: proc(
 	return true
 }
 
-// gpu_tree_dump reads the built tree back for the bench and the parity tests:
-// one `Tree_Leaf` per leaf (up to len(leaves)) and the permuted body list (up to
-// len(order)). It allocates temporary readback buffers and submits its own work,
-// so it is a diagnostic path: call it from the thread that owns the solver, not
-// per tick.
 gpu_tree_dump :: proc(
 	self: ^Gpu_Gravity,
 	leaves: []Tree_Leaf,

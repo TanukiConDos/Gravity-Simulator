@@ -7,14 +7,6 @@ import "core:sync"
 import "core:time"
 import "vendor:vulkan"
 
-// Stream_Handle, Stream_Ops, Instance_Stream and InstanceData are the neutral
-// stream seam, defined in `shared/gfx.odin` so a producer never imports `vk`.
-// The aliases live in `graphic.odin`.
-
-// Backend is the Vulkan side of the renderer: window surface, device, swapchain,
-// pipelines, frame graph, compute and the optional GPU gravity solver. The front
-// (`graphic`) builds one gfx.Frame_Packet per frame and calls backend_draw; every
-// API call, barrier, fence and present stays here.
 Backend :: struct {
 	window:          ^Window,
 	gpu:             GPU,
@@ -26,46 +18,26 @@ Backend :: struct {
 	frame_graph:     Frame_Graph,
 	push:            Push_Descriptors,
 	model:           Model,
-	// Direct rendering (M5): when a compute consumer registers a stream producer,
-	// the instance data is packed from its buffers and the frame waits on its
-	// timeline. The front holds the handle and asks the backend to pump/clear;
-	// the backend dispatches through the producer's ops, so it needs no engine
-	// types to draw the stream.
 	direct_pipeline: Pipeline_ID,
 	direct_push:     Push_Descriptors,
 	direct_valid:    bool,
 	stream:          Instance_Stream,
 	stream_handle:   Stream_Handle,
 	stream_ops:      Stream_Ops,
-	// Frame value the currently held stream was last read at. The producer
-	// releases the stream with this value so it waits for that frame before
-	// reusing the buffers.
 	direct_release_value: u64,
 	direct_logged:   bool,
 	direct_count:    int,
-	// Signals every submitted frame so the producer can keep its render columns
-	// stable while this thread reads them (the reverse of the frame's wait on
-	// the producer's timeline).
 	frame_timeline:  Timeline,
 	instances:       InstanceBuffer,
-	// The packet being recorded, so the frame-graph callbacks can reach this
-	// frame's camera and instance columns.
 	packet:          ^gfx.Frame_Packet,
-	// The pick ID is a transient owned by the frame graph; the backend only owns
-	// the readback buffers and the state used to resolve them.
 	frame_color:     Render_Target,
 	pick_readback:   [MAX_FRAMES_IN_FLIGHT]Buffer,
 	pick_pending:    [MAX_FRAMES_IN_FLIGHT]bool,
 	current_frame:   u32,
-	// Hot reload: the main thread sets these, the graphics thread consumes them
-	// at the top of a frame. Kept out of the frame path until requested.
 	shader_reload_requested:      u32,
 	frame_graph_reload_requested: u32,
 }
 
-// backend_init creates the whole Vulkan side for a window. It reads no engine
-// state: the caller seeds the instance columns and supplies any GPU-produced
-// stream separately.
 backend_init :: proc(window: ^Window) -> (result: ^Backend, ok: bool) {
 	self := new(Backend)
 	committed := false
@@ -116,27 +88,17 @@ backend_destroy :: proc(self: ^Backend) {
 	log.infof("[VULKAN] Backend shutdown complete")
 }
 
-// backend_instances_seed fills the static instance columns (radius, selection)
-// once. The front converts its body view into these plain columns; the backend
-// owns the packed vertex layout and the GPU buffers.
 backend_instances_seed :: proc(self: ^Backend, bodies: []u32, radii: []f32, selected: []u8) {
 	if self == nil {return}
 	instance_buffer_write_static(&self.instances, bodies, radii, selected)
 }
 
-// backend_instances_reseed replaces the static columns while frames may still be
-// in flight (a hot-reloaded gameplay layer spawned bodies). It waits for the
-// frame timeline because `instance_buffer_ensure` may reallocate the buffers.
 backend_instances_reseed :: proc(self: ^Backend, bodies: []u32, radii: []f32, selected: []u8) {
 	if self == nil {return}
 	timeline_wait(&self.frame_timeline, self.frame_timeline.value)
 	instance_buffer_write_static(&self.instances, bodies, radii, selected)
 }
 
-// backend_set_stream_producer registers the GPU producer the renderer may draw
-// from. `handle` is opaque to the backend; `ops` is the producer's dispatch
-// table. Installing a new producer releases any stream the backend currently
-// holds through the previous producer.
 backend_set_stream_producer :: proc(self: ^Backend, handle: Stream_Handle, ops: Stream_Ops) {
 	if self == nil {return}
 	if self.direct_valid {backend_clear_stream(self)}
@@ -147,10 +109,6 @@ backend_set_stream_producer :: proc(self: ^Backend, handle: Stream_Handle, ops: 
 	}
 }
 
-// backend_pump_stream asks the installed producer for a newly published stream
-// and adopts it. The producer returns false while it has nothing new; the backend
-// then keeps the stream it already holds. The previous stream is released with
-// the last frame value that read it.
 backend_pump_stream :: proc(self: ^Backend) -> bool {
 	if self == nil || self.stream_ops.claim == nil {return false}
 	stream, ok := self.stream_ops.claim(self.stream_handle)
@@ -173,8 +131,6 @@ backend_pump_stream :: proc(self: ^Backend) -> bool {
 	return true
 }
 
-// backend_clear_stream releases the held stream through its producer and returns
-// to the CPU instance columns.
 backend_clear_stream :: proc(self: ^Backend) {
 	if self == nil {return}
 	if self.direct_valid && self.stream_ops.release != nil {
@@ -186,27 +142,16 @@ backend_clear_stream :: proc(self: ^Backend) {
 	self.direct_logged = false
 }
 
-// backend_instance_mode tells the front whether this frame's instance data comes
-// from its CPU columns (CPU) or from a GPU producer's stream (BACKEND). The read
-// is graphics-thread only, like every field of the frame path.
 backend_instance_mode :: proc(self: ^Backend) -> gfx.Instance_Mode {
 	if self != nil && self.direct_valid {return .BACKEND}
 	return .CPU
 }
 
-// backend_request_shader_reload asks the graphics thread to rebuild every
-// registered pipeline from the current SPIR-V on its next frame. Safe to call
-// from the main thread.
 backend_request_shader_reload :: proc(self: ^Backend) {
 	if self == nil {return}
 	sync.atomic_store(&self.shader_reload_requested, u32(1))
 }
 
-// _backend_validate_rebuilt_pipeline checks a freshly built pipeline against the
-// push-descriptor interface the renderer has already allocated. A shader that
-// changes those bindings is rejected: the live pipeline keeps drawing instead of
-// crashing the next frame. Validation mutates the cached stage flags, so a
-// failure restores them from the old pipeline.
 @(private)
 _backend_validate_rebuilt_pipeline :: proc(
 	user: rawptr,
@@ -235,10 +180,6 @@ _backend_validate_rebuilt_pipeline :: proc(
 	return true
 }
 
-// _backend_reload_shaders rebuilds the backend's graphics pipelines in place.
-// It waits only for the frame timeline the backend itself advances: commands
-// that could reference the live handles have completed, while the physics
-// thread's compute queue is untouched.
 @(private)
 _backend_reload_shaders :: proc(self: ^Backend) {
 	if sync.atomic_load(&self.shader_reload_requested) == 0 {return}
@@ -264,16 +205,11 @@ _backend_reload_shaders :: proc(self: ^Backend) {
 	}
 }
 
-// backend_request_frame_graph_reload asks the graphics thread to re-parse
-// `frame_graph.json` on its next frame. Safe to call from the main thread.
 backend_request_frame_graph_reload :: proc(self: ^Backend) {
 	if self == nil {return}
 	sync.atomic_store(&self.frame_graph_reload_requested, u32(1))
 }
 
-// _backend_validate_frame_graph rejects a reloaded graph that names an import or
-// pass this backend has no implementation for, and checks that each external
-// resource has the texture/buffer shape its resolver produces.
 @(private)
 _backend_validate_frame_graph :: proc(fg: ^Frame_Graph) -> bool {
 	if fg == nil {return false}
@@ -306,9 +242,6 @@ _backend_validate_frame_graph :: proc(fg: ^Frame_Graph) -> bool {
 	return true
 }
 
-// _backend_reload_frame_graph swaps in a freshly parsed graph. The old graph owns
-// its transients, so it is destroyed only after the frame timeline shows that no
-// submitted frame still reads them.
 @(private)
 _backend_reload_frame_graph :: proc(self: ^Backend) {
 	if sync.atomic_load(&self.frame_graph_reload_requested) == 0 {return}
@@ -337,9 +270,6 @@ _backend_reload_frame_graph :: proc(self: ^Backend) {
 	)
 }
 
-// backend_draw runs one frame: resize/acquire, pick resolution, the optional
-// direct instance pack, the frame graph, submit and present. A RETRY result
-// means no frame slot was consumed; the caller keeps its state and calls again.
 backend_draw :: proc(
 	self: ^Backend,
 	packet: ^gfx.Frame_Packet,
@@ -393,8 +323,6 @@ backend_draw :: proc(
 	command_buffer := command_pool_begin(&self.command_pool, frame)
 	self.frame_color = swapchain_color_target(&self.swapchain, image_idx)
 	fg_set_pass_enabled(&self.frame_graph, "pick_copy", packet.pick.requested)
-	// The instance pack is compute, so it must be recorded before the render
-	// pass begins; the main pass then binds the buffer it wrote.
 	if self.direct_valid {
 		found.profile_scope_args("graphics.instance_pack", "n=%d", {self.stream.count})
 		self.direct_count = _backend_pack_instances(self, command_buffer, frame)
@@ -433,8 +361,6 @@ backend_draw :: proc(
 		log.errorf("[VULKAN] Failed to submit frame!")
 		return .FATAL, result
 	}
-	// The frame that just read the held stream keeps it busy until it completes;
-	// the caller releases it with this value on the next claim or clear.
 	if self.direct_valid {
 		self.direct_release_value = frame_value
 	}
@@ -462,9 +388,6 @@ backend_draw :: proc(
 	return .OK, result
 }
 
-// _backend_init_direct creates the instance pack pipeline. It runs on the
-// graphics queue inside the frame command buffer, so it needs no compute
-// context of its own.
 @(private)
 _backend_init_direct :: proc(self: ^Backend) -> bool {
 	pipeline, built := pipeline_registry_add_compute(
@@ -484,8 +407,6 @@ _backend_init_direct :: proc(self: ^Backend) -> bool {
 	return true
 }
 
-// One readback buffer per frame in flight. The pick ID itself is a transient
-// owned by the frame graph; a zero value read back means "no hit".
 @(private)
 _backend_create_pick_resources :: proc(self: ^Backend) -> bool {
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
@@ -502,10 +423,6 @@ _backend_destroy_pick_resources :: proc(self: ^Backend) {
 	}
 }
 
-// Recreates the swapchain and, only if the attachment formats actually changed,
-// rebuilds the pipeline. The pipeline no longer references the swapchain, so a
-// plain resize reuses it as-is. The camera aspect is not touched here: the front
-// keeps it in sync from the framebuffer snapshot.
 @(private)
 _backend_recreate_swapchain :: proc(self: ^Backend) -> bool {
 	swapchain_recreate(&self.swapchain) or_return
@@ -524,11 +441,6 @@ _backend_recreate_swapchain :: proc(self: ^Backend) -> bool {
 	return true
 }
 
-// Rebuilding a 0x0 swapchain is invalid. GLFW only updates the framebuffer size
-// while processing events on the main thread, so this waits for the main-thread
-// snapshot to report a valid size (the graphics thread never queries GLFW) and
-// lets the next frame retry while minimized. Returns false only on a fatal
-// error.
 @(private)
 _backend_recreate_if_possible :: proc(self: ^Backend) -> bool {
 	if !window_framebuffer_valid(self.window) {
@@ -538,8 +450,6 @@ _backend_recreate_if_possible :: proc(self: ^Backend) -> bool {
 	return _backend_recreate_swapchain(self)
 }
 
-// Import resolver: maps the graph's external resource names to the targets and
-// buffers that exist for the current frame.
 @(private)
 _backend_resolve_import :: proc(user: rawptr, name: string, frame: u32, out: ^Fg_Resolved) -> bool {
 	self := cast(^Backend)user
@@ -561,7 +471,6 @@ _backend_resolve_import :: proc(user: rawptr, name: string, frame: u32, out: ^Fg
 	return true
 }
 
-// Dispatch by pass name: the JSON owns the structure, this owns the draw calls.
 @(private)
 _backend_record_pass :: proc(user: rawptr, fg: ^Frame_Graph, pass: ^Fg_Pass, cmd: vulkan.CommandBuffer, frame: u32) {
 	self := cast(^Backend)user
@@ -606,28 +515,18 @@ _backend_draw_main :: proc(self: ^Backend, cmd: vulkan.CommandBuffer, frame: u32
 	push_descriptors_flush(&self.push, cmd, pipeline.layout, frame)
 	model_bind(&self.model, cmd, MESH_BINDING)
 	instance_buffer_bind(&self.instances, cmd, frame, INSTANCE_BINDING)
-	// Draw exactly the instances updated this frame; drawing more would reuse
-	// stale data in this frame's instance buffer.
 	if valid > 0 {
 		found.profile_scope_args("graphics.draw_indexed", "instances=%d", {valid})
 		vulkan.CmdDrawIndexed(cmd, self.model.index_count, u32(valid), 0, 0, 0)
 	}
 }
 
-// _buffer_handle unwraps a neutral buffer handle into its Vulkan handle. Every
-// neutral buffer was created through this backend's compute API, so the handle
-// is one of our `Buffer` values.
 @(private)
 _buffer_handle :: proc(b: gfx.Buffer) -> vulkan.Buffer {
 	if b.id == nil {return 0}
 	return (cast(^Buffer)b.id).buffer
 }
 
-// _backend_verify_stream gives the stream's owner a one-shot chance to check the
-// instance data the pack shader produced. The previous frame that used this slot
-// has completed (the fence above), so its instance data is readable. The backend
-// supplies the mapped buffer; the owner supplies the reference (the GPU physics
-// package compares against its published snapshot), so no engine types leak in.
 @(private)
 _backend_verify_stream :: proc(self: ^Backend, frame: u32) {
 	when ODIN_DEBUG {
@@ -639,9 +538,6 @@ _backend_verify_stream :: proc(self: ^Backend, frame: u32) {
 	}
 }
 
-// _backend_pack_instances builds this frame's instance data on the GPU from the
-// producer's stream and returns the instance count. The frame submission waits
-// on the producer's timeline, so the buffers are complete here.
 @(private)
 _backend_pack_instances :: proc(self: ^Backend, cmd: vulkan.CommandBuffer, frame: u32) -> int {
 	view := &self.stream
@@ -653,10 +549,6 @@ _backend_pack_instances :: proc(self: ^Backend, cmd: vulkan.CommandBuffer, frame
 	push := Instance_Pack_Push{count = u32(count), mode = view.mode}
 	pipeline_push_constants(pipeline, cmd, &push, size_of(Instance_Pack_Push))
 
-	// Bodies are pool-indexed in octree mode, so their range must cover every
-	// entity the live list can name: use the whole capacity for the pool-indexed
-	// columns (bodies/radii/selected) and the live count for the slot-indexed
-	// list.
 	pool_range := vulkan.DeviceSize(view.capacity * size_of(u32))
 	bodies_range := vulkan.DeviceSize(view.capacity * view.body_stride)
 	live_range := vulkan.DeviceSize(count * size_of(u32))
@@ -684,9 +576,6 @@ _backend_pack_instances :: proc(self: ^Backend, cmd: vulkan.CommandBuffer, frame
 	return count
 }
 
-// Copies the one ID pixel under the cursor. The frame graph has already put the
-// pick_id target in TRANSFER_SRC; the copy rides in the frame command buffer.
-// The request itself is cleared by the front once this frame returns OK.
 @(private)
 _backend_copy_pick :: proc(self: ^Backend, fg: ^Frame_Graph, cmd: vulkan.CommandBuffer, frame: u32) {
 	if self.packet == nil || self.pick_pending[frame] {return}
@@ -716,9 +605,6 @@ _backend_copy_pick :: proc(self: ^Backend, fg: ^Frame_Graph, cmd: vulkan.Command
 	log.debugf("[PICK] copy (%d, %d) slot=%d", x, y, frame)
 }
 
-// Reads a pending result. The caller must have ensured the slot's frame fence is
-// signaled (the copy is part of that frame's submission). The result is returned
-// to the front, which applies it to the simulation.
 @(private)
 _backend_pick_resolve_slot :: proc(self: ^Backend, frame: u32, result: ^gfx.Frame_Result) {
 	if !self.pick_pending[frame] {return}
@@ -730,8 +616,6 @@ _backend_pick_resolve_slot :: proc(self: ^Backend, frame: u32, result: ^gfx.Fram
 	log.debugf("[PICK] slot %d instance %d", frame, result.picked)
 }
 
-// Non-blocking: resolves any slot whose frame has already completed, so a click
-// is normally applied a frame later without ever stalling.
 @(private)
 _backend_pick_resolve_ready :: proc(self: ^Backend, result: ^gfx.Frame_Result) {
 	for frame in 0 ..< MAX_FRAMES_IN_FLIGHT {
